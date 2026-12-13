@@ -1,0 +1,304 @@
+//! Signer traversal, state and index-log tests.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use xmss_mt::{
+    Error, FileIndexLog, IndexLog, LogError, MemoryIndexLog, Params, SecretKey, Signer, SignerConfig, signature_index,
+    verify,
+};
+
+fn key(p: Params, tag: u8) -> SecretKey {
+    SecretKey::from_seeds(p, &[tag; 32], &[tag ^ 0x55; 32], &[tag ^ 0xaa; 32])
+}
+
+fn msg(i: u64) -> Vec<u8> {
+    format!("message {i}").into_bytes()
+}
+
+/// A signer positioned at `idx` (fresh rebuild): the reference for
+/// signatures produced by a long-running signer.
+fn fresh_sig(sk: &SecretKey, idx: u64, m: &[u8]) -> Vec<u8> {
+    let log = MemoryIndexLog::new();
+    log.advance(&sk.public_key().key_id(), None, idx).unwrap();
+    let s = Signer::open(sk, log, SignerConfig { chain_stride: None, ..Default::default() }).unwrap();
+    s.sign(m).unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Maint {
+    /// Never run maintenance: every rollover completes synchronously.
+    None,
+    /// Run all pending maintenance after every signature.
+    All,
+    /// Run one unit of maintenance after every signature.
+    One,
+}
+
+/// Signs every index of a tiny key in order and checks each signature
+/// against a freshly rebuilt signer, then checks exhaustion.
+fn exhaust(p: Params, stride: Option<u8>, maint: Maint) {
+    let sk = key(p, 7);
+    let pk = sk.public_key();
+    let cfg = SignerConfig { chain_stride: stride, reserve_chunk: 5, reserve_low_water: 2, ..Default::default() };
+    let signer = Signer::create(&sk, MemoryIndexLog::new(), cfg).unwrap();
+    for i in 0..p.max_signatures() {
+        let m = msg(i);
+        let sig = signer.sign(&m).unwrap();
+        assert_eq!(signature_index(&p, &sig).unwrap(), i);
+        verify(&pk, &m, &sig).unwrap_or_else(|e| panic!("{p} {stride:?} {maint:?} idx {i}: {e}"));
+        assert_eq!(sig, fresh_sig(&sk, i, &m), "{p} {stride:?} {maint:?} idx {i}");
+        match maint {
+            Maint::None => {}
+            Maint::All => signer.maintain_all(),
+            Maint::One => {
+                signer.maintain();
+            }
+        }
+    }
+    assert!(matches!(signer.sign(b"x"), Err(Error::Exhausted)));
+    assert_eq!(signer.remaining(), 0);
+}
+
+#[test]
+fn exhaust_tiny_keys() {
+    // h' = 2: 4 leaves per tree, every signature near a rollover.
+    for (h, d) in [(6, 3), (8, 4), (4, 1), (6, 2)] {
+        let p = Params::custom(h, d).unwrap();
+        for stride in [None, Some(1), Some(4), Some(16)] {
+            for maint in [Maint::None, Maint::All, Maint::One] {
+                exhaust(p, stride, maint);
+            }
+        }
+    }
+}
+
+/// Long sequential run on XMSSMT-SHA2_20/4_256 (h' = 5) crossing layer-0
+/// rollovers every 32 signatures and the layer-1 rollover at 1024, with
+/// byte comparison against the reference vectors where they exist.
+#[test]
+fn sequential_20_4_against_vectors() {
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/sig_xmssmt_sha2_20_4_256.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let hex = |s: &serde_json::Value| -> Vec<u8> {
+        let s = s.as_str().unwrap();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    };
+    let seed = |k: &str| -> [u8; 32] { hex(&v[k]).try_into().unwrap() };
+    let p = Params::XMSSMT_SHA2_20_4_256;
+    let sk = SecretKey::from_seeds(p, &seed("sk_seed"), &seed("sk_prf"), &seed("pub_seed"));
+    let pk = sk.public_key();
+    let mut want = std::collections::HashMap::new();
+    for e in v["signatures"].as_array().unwrap() {
+        want.entry(e["idx"].as_u64().unwrap()).or_insert((hex(&e["msg"]), hex(&e["sig"])));
+    }
+    let signer = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig { chain_stride: Some(2), ..Default::default() })
+        .unwrap();
+    let maint = signer.spawn_maintenance();
+    let mut matched = 0;
+    for i in 0..2100u64 {
+        let (m, expect) = match want.get(&i) {
+            Some((m, s)) => (m.clone(), Some(s)),
+            None => (msg(i), None),
+        };
+        let sig = signer.sign(&m).unwrap();
+        if let Some(s) = expect {
+            assert_eq!(&sig, s, "idx {i}");
+            matched += 1;
+        } else if i % 7 == 0 {
+            verify(&pk, &m, &sig).unwrap_or_else(|e| panic!("idx {i}: {e}"));
+        }
+    }
+    drop(maint);
+    assert!(matched >= 6, "matched {matched}");
+}
+
+#[test]
+fn restart_skips_reserved_indices() {
+    let p = Params::custom(12, 3).unwrap();
+    let sk = key(p, 3);
+    let pk = sk.public_key();
+    let log = Arc::new(MemoryIndexLog::new());
+    let cfg = SignerConfig { reserve_chunk: 10, reserve_low_water: 3, ..Default::default() };
+    let mut used = HashSet::new();
+    let mut last = None;
+    {
+        let s = Signer::create(&sk, log.clone(), cfg.clone()).unwrap();
+        for i in 0..25u64 {
+            let sig = s.sign(&msg(i)).unwrap();
+            let idx = signature_index(&p, &sig).unwrap();
+            assert!(used.insert(idx));
+            last = Some(idx);
+        }
+        assert!(s.reserved_until() > 24);
+    }
+    let high = log.load(&pk.key_id()).unwrap().unwrap();
+    assert!(high > last.unwrap());
+    let s = Signer::open(&sk, log.clone(), cfg).unwrap();
+    assert_eq!(s.next_index(), high);
+    for i in 0..40u64 {
+        let m = msg(1000 + i);
+        let sig = s.sign(&m).unwrap();
+        let idx = signature_index(&p, &sig).unwrap();
+        assert!(idx >= high && used.insert(idx), "index {idx} reused");
+        verify(&pk, &m, &sig).unwrap();
+        s.maintain_all();
+    }
+}
+
+#[test]
+fn unknown_key_state_and_double_create() {
+    let p = Params::custom(6, 2).unwrap();
+    let sk = key(p, 1);
+    assert!(matches!(Signer::open(&sk, MemoryIndexLog::new(), SignerConfig::default()), Err(Error::UnknownKeyState)));
+    let log = Arc::new(MemoryIndexLog::new());
+    let _s = Signer::create(&sk, log.clone(), SignerConfig::default()).unwrap();
+    assert!(Signer::create(&sk, log.clone(), SignerConfig::default()).is_err());
+}
+
+#[test]
+fn reservation_non_blocking_and_background_extension() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 9);
+    let log = Arc::new(MemoryIndexLog::new());
+    let cfg = SignerConfig {
+        reserve_chunk: 4,
+        reserve_low_water: 2,
+        block_on_reservation: false,
+        ..Default::default()
+    };
+    let s = Signer::create(&sk, log.clone(), cfg).unwrap();
+    for i in 0..4 {
+        s.sign(&msg(i)).unwrap();
+    }
+    // Reservation used up and no maintenance ran: refuse rather than block.
+    assert!(matches!(s.sign(b"x"), Err(Error::ReservationUnavailable)));
+    assert!(s.maintain());
+    assert_eq!(s.reserved_until(), 8);
+    // Background extension happens at the low-water mark, ahead of need.
+    s.sign(b"a").unwrap();
+    s.sign(b"b").unwrap();
+    s.sign(b"c").unwrap();
+    s.maintain();
+    assert_eq!(s.reserved_until(), 12);
+    assert_eq!(s.next_index(), 7);
+}
+
+#[test]
+fn conflicting_writer_poisons() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 11);
+    let id = sk.public_key().key_id();
+    let log = Arc::new(MemoryIndexLog::new());
+    let cfg = SignerConfig { reserve_chunk: 3, reserve_low_water: 1, ..Default::default() };
+    let s = Signer::create(&sk, log.clone(), cfg).unwrap();
+    for i in 0..3 {
+        s.sign(&msg(i)).unwrap();
+    }
+    // Someone else moves the high-water mark (e.g. a second process).
+    log.advance(&id, Some(3), 100).unwrap();
+    assert!(matches!(s.sign(b"x"), Err(Error::Log(LogError::Conflict { .. }))));
+    assert!(matches!(s.sign(b"y"), Err(Error::Poisoned)));
+}
+
+#[test]
+fn concurrent_signing_with_background_maintenance() {
+    let p = Params::custom(20, 4).unwrap();
+    let sk = key(p, 5);
+    let pk = sk.public_key();
+    let cfg = SignerConfig { reserve_chunk: 64, reserve_low_water: 32, ..Default::default() };
+    let s = Arc::new(Signer::create(&sk, MemoryIndexLog::new(), cfg).unwrap());
+    let _m = s.spawn_maintenance();
+    let threads: Vec<_> = (0..4)
+        .map(|t| {
+            let s = s.clone();
+            let pk = pk.clone();
+            std::thread::spawn(move || {
+                let mut idxs = Vec::new();
+                for i in 0..300u64 {
+                    let m = msg(t * 1_000_000 + i);
+                    let sig = s.sign(&m).unwrap();
+                    verify(&pk, &m, &sig).unwrap();
+                    idxs.push(signature_index(&p, &sig).unwrap());
+                }
+                idxs
+            })
+        })
+        .collect();
+    let mut all = HashSet::new();
+    for t in threads {
+        for i in t.join().unwrap() {
+            assert!(all.insert(i), "index {i} used twice");
+        }
+    }
+    assert_eq!(all.len(), 1200);
+    assert_eq!(*all.iter().max().unwrap(), 1199);
+}
+
+#[test]
+fn xmss_single_tree() {
+    let p = Params::XMSS_SHA2_10_256;
+    let sk = key(p, 2);
+    let pk = sk.public_key();
+    let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
+    for i in 0..40u64 {
+        let m = msg(i);
+        let sig = s.sign(&m).unwrap();
+        assert_eq!(sig.len(), 2500);
+        verify(&pk, &m, &sig).unwrap();
+        if i % 9 == 0 {
+            assert_eq!(sig, fresh_sig(&sk, i, &m));
+        }
+    }
+}
+
+fn tmp_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("xmss-mt-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("index.log")
+}
+
+#[test]
+fn file_index_log() {
+    let path = tmp_path("file");
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 4);
+    let id = sk.public_key().key_id();
+    let cfg = SignerConfig { reserve_chunk: 16, reserve_low_water: 4, ..Default::default() };
+    {
+        let log = FileIndexLog::open(&path).unwrap();
+        assert!(matches!(FileIndexLog::open(&path), Err(LogError::Locked)));
+        let s = Signer::create(&sk, log, cfg.clone()).unwrap();
+        for i in 0..40 {
+            s.sign(&msg(i)).unwrap();
+        }
+    }
+    let high = {
+        let log = FileIndexLog::open(&path).unwrap();
+        let high = log.load(&id).unwrap().unwrap();
+        assert!((40..=48).contains(&high), "high {high}");
+        assert!(matches!(log.load(&key(p, 5).public_key().key_id()), Err(LogError::WrongKey)));
+        high
+    };
+    // A torn write damages at most the slot being written: corrupt the
+    // newer slot and the older value must still load.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let newer = {
+        let seq = |o: usize| u64::from_le_bytes(bytes[o + 40..o + 48].try_into().unwrap());
+        if seq(0) > seq(64) { 0 } else { 64 }
+    };
+    bytes[newer + 50] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let log = FileIndexLog::open(&path).unwrap();
+    let older = log.load(&id).unwrap().unwrap();
+    assert_eq!(older, high - 16);
+    let s = Signer::open(&sk, log, cfg).unwrap();
+    assert_eq!(s.next_index(), older);
+    let sig = s.sign(b"after torn write").unwrap();
+    verify(&sk.public_key(), b"after torn write", &sig).unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

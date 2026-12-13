@@ -1,0 +1,54 @@
+//! Error type.
+
+use crate::index_log::LogError;
+
+#[derive(Debug)]
+pub enum Error {
+    /// Malformed encoding (wrong length or magic).
+    InvalidLength,
+    /// Unsupported or inconsistent parameters.
+    InvalidParams,
+    /// OID not in the registry, or not matching the expected parameters.
+    UnknownOid(u32),
+    /// Signature verification failed.
+    InvalidSignature,
+    /// The OS random number generator failed.
+    Rng,
+    /// Every index of the key has been used (or reserved and lost).
+    Exhausted,
+    /// The durable reservation is used up and could not be extended without
+    /// blocking (`try_sign`), or the log failed while extending it.
+    ReservationUnavailable,
+    /// The index log reported a conflicting writer or another fatal
+    /// condition; the signer refuses to sign from now on.
+    Poisoned,
+    /// The index log has no record for an existing key.
+    UnknownKeyState,
+    /// An error from the index log.
+    Log(LogError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::InvalidLength => f.write_str("invalid encoding length"),
+            Error::InvalidParams => f.write_str("invalid parameters"),
+            Error::UnknownOid(o) => write!(f, "unknown or mismatched OID {o:#x}"),
+            Error::InvalidSignature => f.write_str("invalid signature"),
+            Error::Rng => f.write_str("random number generator failure"),
+            Error::Exhausted => f.write_str("key exhausted"),
+            Error::ReservationUnavailable => f.write_str("no durably reserved index available"),
+            Error::Poisoned => f.write_str("signer poisoned by an index log failure"),
+            Error::UnknownKeyState => f.write_str("index log has no record for this key"),
+            Error::Log(e) => write!(f, "index log: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<LogError> for Error {
+    fn from(e: LogError) -> Self {
+        Error::Log(e)
+    }
+}

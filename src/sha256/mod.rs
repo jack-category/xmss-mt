@@ -296,7 +296,7 @@ pub fn compress(cv: &mut Cv, blocks: &[Block]) {
 }
 
 /// Compresses whole 64-byte blocks of `data` (length a multiple of 64).
-fn compress_bytes(cv: &mut Cv, data: &[u8]) {
+pub fn compress_bytes(cv: &mut Cv, data: &[u8]) {
     debug_assert_eq!(data.len() % 64, 0);
     #[cfg(target_arch = "x86_64")]
     if cpu_features().sha {
