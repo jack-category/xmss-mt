@@ -502,8 +502,8 @@ fn upper_bytes(k: &KeyCtx, layers: &[Layer], idx: u64) -> Vec<u8> {
 struct Wake {
     /// Work may be pending (set by `sign`).
     pending: bool,
-    /// The maintenance thread is waiting on `wake_cv`.
-    parked: bool,
+    /// Maintenance threads waiting on `wake_cv`.
+    parked: usize,
 }
 
 struct Reservation {
@@ -753,7 +753,7 @@ impl Signer {
                     }
                     let mut g = inner.wake.lock().unwrap();
                     if !g.pending {
-                        g.parked = true;
+                        g.parked += 1;
                         g = inner
                             .wake_cv
                             .wait_timeout_while(g, Duration::from_millis(100), |w| {
@@ -761,7 +761,7 @@ impl Signer {
                             })
                             .unwrap()
                             .0;
-                        g.parked = false;
+                        g.parked -= 1;
                     }
                     g.pending = false;
                 }
@@ -781,7 +781,7 @@ impl Inner {
     fn kick(&self) {
         let mut w = self.wake.lock().unwrap();
         w.pending = true;
-        if w.parked {
+        if w.parked > 0 {
             self.wake_cv.notify_one();
         }
     }
