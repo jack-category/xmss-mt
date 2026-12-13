@@ -413,3 +413,50 @@ fn open_with_floor_recovers_lost_log() {
     let s = Signer::open_with_floor(&sk, log, SignerConfig::default(), 100).unwrap();
     assert_eq!(s.next_index(), 900);
 }
+
+#[test]
+fn batch_verify_matches_single() {
+    use xmss_mt::{Verifier, verify_batch};
+    // Several keys with different parameters, valid and invalid items mixed.
+    let sets = [
+        Params::custom(12, 4).unwrap(),
+        Params::custom(10, 2).unwrap(),
+        Params::custom(8, 1).unwrap(),
+    ];
+    let mut items: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut verifiers = Vec::new();
+    for (k, &p) in sets.iter().enumerate() {
+        let sk = key(p, 30 + k as u8);
+        verifiers.push(Verifier::new(sk.public_key()));
+        let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
+        for i in 0..40u64 {
+            let m = msg(i * 10 + k as u64);
+            let mut sig = s.sign(&m).unwrap();
+            s.maintain_all();
+            match i % 5 {
+                1 => sig[p.index_bytes() + 40] ^= 1, // bottom layer
+                2 => *sig.last_mut().unwrap() ^= 1,  // top layer
+                3 => sig.truncate(sig.len() - 1),    // length
+                _ => {}
+            }
+            items.push((k, m, sig));
+        }
+    }
+    // Interleave keys.
+    items.sort_by_key(|(k, m, _)| (m.len(), m.clone(), *k));
+    let want: Vec<bool> = items
+        .iter()
+        .map(|(k, m, s)| verify(verifiers[*k].public_key(), m, s).is_ok())
+        .collect();
+    assert!(want.iter().filter(|&&b| b).count() > 40);
+    for round in 0..2 {
+        // Round 1 runs with warm Verifier caches.
+        let batch: Vec<(&Verifier, &[u8], &[u8])> = items
+            .iter()
+            .map(|(k, m, s)| (&verifiers[*k], &m[..], &s[..]))
+            .collect();
+        let got: Vec<bool> = verify_batch(&batch).iter().map(|r| r.is_ok()).collect();
+        assert_eq!(got, want, "round {round}");
+    }
+    assert!(verify_batch(&[]).is_empty());
+}

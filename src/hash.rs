@@ -249,6 +249,32 @@ impl HashCtx {
         s: &mut Scratch,
         mut capture: impl FnMut(usize, u32, &Node),
     ) {
+        // Chains are independent: run them in groups whose per-step buffers
+        // stay cache-resident.
+        let mut o = 0;
+        while o < values.len() {
+            let e = (o + CHAIN_GROUP).min(values.len());
+            self.chains_group(
+                &adrs[o..e],
+                &start[o..e],
+                &steps[o..e],
+                &mut values[o..e],
+                s,
+                |i, p, v| capture(o + i, p, v),
+            );
+            o = e;
+        }
+    }
+
+    fn chains_group(
+        &self,
+        adrs: &[Adrs],
+        start: &[u8],
+        steps: &[u8],
+        values: &mut [Node],
+        s: &mut Scratch,
+        mut capture: impl FnMut(usize, u32, &Node),
+    ) {
         let n = values.len();
         debug_assert!(adrs.len() == n && start.len() == n && steps.len() == n);
         let max = steps.iter().copied().max().unwrap_or(0);
@@ -387,6 +413,10 @@ pub fn wots_digits(m: &Node) -> [u8; WOTS_LEN] {
     d
 }
 
+/// Chains processed together per step (bounded so the step's block
+/// buffers stay in L2).
+const CHAIN_GROUP: usize = 512;
+
 /// Reusable buffers for the batch hash calls.
 #[derive(Default)]
 pub struct Scratch {
@@ -440,6 +470,155 @@ mod tests {
                 want,
                 "len {len}"
             );
+        }
+    }
+}
+
+impl HashCtx {
+    /// The PRF midstate over `PUB_SEED` (public).
+    pub fn prf_midstate(&self) -> &Cv {
+        &self.prf_mid
+    }
+
+    /// The constant padding block of 128-byte messages, pre-scheduled.
+    pub(crate) fn pad128(&self) -> &BlockSchedule {
+        &self.pad128
+    }
+}
+
+/// Batches spanning several keys: every job carries the PRF midstate of
+/// its key's `PUB_SEED` (`mids[key[i]]`), so verifications of signatures
+/// from different signers can share SHA-256 lanes.
+pub mod multi {
+    use super::*;
+
+    /// `out[i] = RAND_HASH(left[i], right[i], PUB_SEED_{key[i]}, adrs[i])`.
+    pub fn rand_hash(
+        mids: &[Cv],
+        pad128: &BlockSchedule,
+        key: &[u32],
+        adrs: &[Adrs],
+        left: &[Node],
+        right: &[Node],
+        out: &mut [Node],
+        s: &mut Scratch,
+    ) {
+        let n = adrs.len();
+        let mut cvs = Vec::with_capacity(3 * n);
+        s.b1.clear();
+        for kam in 0..3 {
+            for i in 0..n {
+                let mut a = adrs[i];
+                a[7] = kam;
+                s.b1.push(block_96(&a));
+                cvs.push(mids[key[i] as usize]);
+            }
+        }
+        s.prf_out.resize(3 * n, [0; 8]);
+        sha256::compress_batch(
+            CvIn::PerJob(&cvs),
+            &[BlockIn::PerJob(&s.b1)],
+            &mut s.prf_out,
+        );
+        let (keys, rest) = s.prf_out.split_at(n);
+        let (bm0, bm1) = rest.split_at(n);
+        s.b1.clear();
+        s.b2.clear();
+        for i in 0..n {
+            s.b1.push(block_tagged(1, &keys[i]));
+            s.b2.push(block_pair(
+                &xor(&left[i], &bm0[i]),
+                &xor(&right[i], &bm1[i]),
+            ));
+        }
+        sha256::compress_batch(
+            CvIn::Shared(&IV),
+            &[
+                BlockIn::PerJob(&s.b1),
+                BlockIn::PerJob(&s.b2),
+                BlockIn::SharedScheduled(pad128),
+            ],
+            out,
+        );
+    }
+
+    /// Ragged WOTS+ chains across keys; see [`HashCtx::chains`].
+    pub fn chains(
+        mids: &[Cv],
+        key: &[u32],
+        adrs: &[Adrs],
+        start: &[u8],
+        steps: &[u8],
+        values: &mut [Node],
+        s: &mut Scratch,
+    ) {
+        let mut o = 0;
+        while o < values.len() {
+            let e = (o + CHAIN_GROUP).min(values.len());
+            chains_group(
+                mids,
+                &key[o..e],
+                &adrs[o..e],
+                &start[o..e],
+                &steps[o..e],
+                &mut values[o..e],
+                s,
+            );
+            o = e;
+        }
+    }
+
+    fn chains_group(
+        mids: &[Cv],
+        key: &[u32],
+        adrs: &[Adrs],
+        start: &[u8],
+        steps: &[u8],
+        values: &mut [Node],
+        s: &mut Scratch,
+    ) {
+        let n = values.len();
+        let max = steps.iter().copied().max().unwrap_or(0);
+        let mut act: Vec<u32> = Vec::with_capacity(n);
+        let mut cvs: Vec<Cv> = Vec::with_capacity(2 * n);
+        for t in 0..max {
+            act.clear();
+            act.extend((0..n as u32).filter(|&i| steps[i as usize] > t));
+            let a = act.len();
+            s.b1.clear();
+            cvs.clear();
+            for kam in 0..2 {
+                for &i in &act {
+                    let i = i as usize;
+                    let mut ad = adrs[i];
+                    ad[6] = (start[i] + t) as u32;
+                    ad[7] = kam;
+                    s.b1.push(block_96(&ad));
+                    cvs.push(mids[key[i] as usize]);
+                }
+            }
+            s.prf_out.resize(2 * a, [0; 8]);
+            sha256::compress_batch(
+                CvIn::PerJob(&cvs),
+                &[BlockIn::PerJob(&s.b1)],
+                &mut s.prf_out,
+            );
+            let (keys, masks) = s.prf_out.split_at(a);
+            s.b1.clear();
+            s.b2.clear();
+            for (k, &i) in act.iter().enumerate() {
+                s.b1.push(block_tagged(0, &keys[k]));
+                s.b2.push(block_96(&xor(&values[i as usize], &masks[k])));
+            }
+            s.out.resize(a, [0; 8]);
+            sha256::compress_batch(
+                CvIn::Shared(&IV),
+                &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2)],
+                &mut s.out,
+            );
+            for (k, &i) in act.iter().enumerate() {
+                values[i as usize] = s.out[k];
+            }
         }
     }
 }

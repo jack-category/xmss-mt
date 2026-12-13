@@ -27,6 +27,8 @@ verify(&pk, b"consensus message", &sig)?;          // plain RFC 8391 verificatio
 // Verifier side: one Verifier per validator key.
 let v = Verifier::new(pk);
 v.verify(b"consensus message", &sig)?;
+// Many signatures (any mix of keys) at once; same results as Verifier::verify.
+let results = xmss_mt::verify_batch(&[(&v, &b"consensus message"[..], &sig[..])]);
 ```
 
 `Signer` is `Send + Sync`; share one instance per key (`Arc<Signer>`). There must be exactly one
@@ -179,7 +181,15 @@ gigabytes. Keygen and open take seconds on 16 cores.
   15 steps), partially constant message schedules, and fewer allocations.
 - **Rollover spike.** The ~10 µs once per 1024 signatures could move to maintenance by
   precomputing the next upper-layer bytes.
-- **Batch verification** across signatures, for more SHA-NI lanes in the ragged chain tails.
+- **Batch verification** (`verify_batch`, multi-key) is implemented and tested equivalent to
+  `Verifier::verify`, but it is neutral on Zen4: 254 µs per signature cold and 45 µs warm,
+  against 241 µs and 41 µs single. SHA-NI saturates at 3–4 streams, and one signature's 67 chains
+  already give that. It should pay off on Zen5 if the 16/32-lane AVX-512 kernels win there; check
+  after calibration.
+- **Where verify and maintenance time goes.** About 81% of leaf computation is the SHA-NI
+  kernels and about 16% is block construction and gather/scatter in the chain loop. A fused
+  chain kernel addresses the latter. Grouping chains to stay in L2 changed nothing; cache
+  capacity is not the bottleneck.
 - **h' = 20 chain cache.** A sliding window of upcoming bottom leaves, recomputed in the
   background at ~2× the maintenance cost.
 - **Secret hygiene.** Seeds, midstates, chain-cache entries and hash scratch are wiped on drop.

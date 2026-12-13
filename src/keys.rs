@@ -352,3 +352,40 @@ impl Verifier {
         Ok(())
     }
 }
+
+impl Verifier {
+    pub(crate) fn ctx(&self) -> &HashCtx {
+        &self.ctx
+    }
+
+    /// Whether this exact (bottom tree, bottom root, upper bytes) triple was
+    /// fully verified before.
+    pub(crate) fn is_cached(&self, tree0: u64, root0: &Node, upper: &[u8]) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|v| v.tree0 == tree0 && v.root0 == *root0 && v.upper == upper)
+    }
+
+    /// Records a fully verified triple (keeps the newest two subtrees).
+    pub(crate) fn remember(&self, tree0: u64, root0: Node, upper: &[u8]) {
+        let v = std::sync::Arc::new(Verified {
+            tree0,
+            root0,
+            upper: upper.to_vec(),
+        });
+        let mut c = self.cache.write().unwrap();
+        let slot = match c
+            .iter()
+            .position(|e| e.as_ref().is_none_or(|e| e.tree0 == tree0))
+        {
+            Some(i) => i,
+            None => (0..2)
+                .min_by_key(|&i| c[i].as_ref().map_or(0, |e| e.tree0))
+                .unwrap(),
+        };
+        c[slot] = Some(v);
+    }
+}

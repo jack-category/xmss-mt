@@ -403,6 +403,30 @@ fn negative() {
         if ok { accepted += 1 } else { rejected += 1 }
     }
     assert_eq!((rejected, accepted), (51, 3));
+
+    // The same cases through one multi-key batch.
+    let cases: Vec<_> = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| {
+            let pk = PublicKey::from_bytes(params(&c["param"]), &hex(&c["pk"])).ok()?;
+            Some((
+                xmss_mt::Verifier::new(pk),
+                hex(&c["msg"]),
+                hex(&c["sig"]),
+                c["valid"].as_bool().unwrap(),
+            ))
+        })
+        .collect();
+    let batch: Vec<_> = cases
+        .iter()
+        .map(|(v, m, s, _)| (v, &m[..], &s[..]))
+        .collect();
+    let got = xmss_mt::verify_batch(&batch);
+    for ((_, _, _, valid), r) in cases.iter().zip(&got) {
+        assert_eq!(r.is_ok(), *valid);
+    }
 }
 
 #[test]

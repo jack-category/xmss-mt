@@ -12,6 +12,7 @@
 // The batch functions take (context, address parts, ranges, scratch) by design.
 #![allow(clippy::too_many_arguments)]
 
+pub mod batch_verify;
 pub mod error;
 pub mod hash;
 pub mod index_log;
@@ -22,6 +23,7 @@ pub mod signer;
 pub mod tree;
 pub mod wots;
 
+pub use batch_verify::verify_batch;
 pub use error::Error;
 pub use index_log::{FileIndexLog, IndexLog, LogError, MemoryIndexLog};
 pub use keys::{KeyId, PublicKey, SecretKey, Verifier, signature_index, verify};

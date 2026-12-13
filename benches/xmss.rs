@@ -146,4 +146,44 @@ fn bench(p: Params) {
         us(pct(&mut lat, 0.5)),
         us(pct(&mut lat, 0.99))
     );
+
+    // Batch verification: 64 signatures from 8 signers, cold and warm caches.
+    let keys: Vec<SecretKey> = (0..8u8)
+        .map(|i| SecretKey::from_seeds(p, &[i; 32], &[i + 1; 32], &[i + 2; 32]))
+        .collect();
+    let mut items = Vec::new();
+    for sk in &keys {
+        let log = MemoryIndexLog::new();
+        log.advance(&sk.public_key().key_id(), None, start).unwrap();
+        let s = Signer::open(sk, log, SignerConfig::default()).unwrap();
+        for i in 0..8u64 {
+            let m = i.to_le_bytes().to_vec();
+            items.push((
+                xmss_mt::Verifier::new(sk.public_key()),
+                m.clone(),
+                s.sign(&m).unwrap(),
+            ));
+            s.maintain_all();
+        }
+    }
+    for label in ["cold", "warm", "warm"] {
+        let fresh: Vec<_> = items
+            .iter()
+            .map(|(v, m, s)| (xmss_mt::Verifier::new(v.public_key().clone()), m, s))
+            .collect();
+        let use_fresh = label == "cold";
+        let batch: Vec<(&xmss_mt::Verifier, &[u8], &[u8])> = if use_fresh {
+            fresh.iter().map(|(v, m, s)| (v, &m[..], &s[..])).collect()
+        } else {
+            items.iter().map(|(v, m, s)| (v, &m[..], &s[..])).collect()
+        };
+        let t = Instant::now();
+        let r = xmss_mt::verify_batch(&batch);
+        let e = t.elapsed();
+        assert!(r.iter().all(|r| r.is_ok()));
+        println!(
+            "verify_batch 64 sigs / 8 keys ({label} caches): {:>8.1} us per signature",
+            us(e) / 64.0
+        );
+    }
 }
