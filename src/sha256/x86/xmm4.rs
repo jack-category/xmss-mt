@@ -38,7 +38,9 @@ pub fn load_blocks(blocks: &[Block; 4]) -> [V; 16] {
     let mut w = [splat(0); 16];
     for k in 0..4 {
         // SAFETY: offset 16q + 4k addresses 16 in-bounds bytes of blocks[q].
-        let t = tr4(core::array::from_fn(|q| unsafe { _mm_loadu_si128(p.add(16 * q + 4 * k).cast()) }));
+        let t = tr4(core::array::from_fn(|q| unsafe {
+            _mm_loadu_si128(p.add(16 * q + 4 * k).cast())
+        }));
         w[4 * k..4 * k + 4].copy_from_slice(&t);
     }
     w
@@ -50,8 +52,12 @@ pub fn load_blocks(blocks: &[Block; 4]) -> [V; 16] {
 pub fn load_cvs(cvs: &[Cv; 4]) -> [V; 8] {
     let p = cvs.as_ptr() as *const u32;
     // SAFETY: offset 8q + 4h addresses 16 in-bounds bytes of cvs[q].
-    let lo = tr4(core::array::from_fn(|q| unsafe { _mm_loadu_si128(p.add(8 * q).cast()) }));
-    let hi = tr4(core::array::from_fn(|q| unsafe { _mm_loadu_si128(p.add(8 * q + 4).cast()) }));
+    let lo = tr4(core::array::from_fn(|q| unsafe {
+        _mm_loadu_si128(p.add(8 * q).cast())
+    }));
+    let hi = tr4(core::array::from_fn(|q| unsafe {
+        _mm_loadu_si128(p.add(8 * q + 4).cast())
+    }));
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 

@@ -28,17 +28,44 @@ pub const ADRS_HASHTREE: u32 = 2;
 
 #[inline]
 pub fn adrs_ots(layer: u32, tree: u64, ots: u32, chain: u32) -> Adrs {
-    [layer, (tree >> 32) as u32, tree as u32, ADRS_OTS, ots, chain, 0, 0]
+    [
+        layer,
+        (tree >> 32) as u32,
+        tree as u32,
+        ADRS_OTS,
+        ots,
+        chain,
+        0,
+        0,
+    ]
 }
 
 #[inline]
 pub fn adrs_ltree(layer: u32, tree: u64, ltree: u32, height: u32, index: u32) -> Adrs {
-    [layer, (tree >> 32) as u32, tree as u32, ADRS_LTREE, ltree, height, index, 0]
+    [
+        layer,
+        (tree >> 32) as u32,
+        tree as u32,
+        ADRS_LTREE,
+        ltree,
+        height,
+        index,
+        0,
+    ]
 }
 
 #[inline]
 pub fn adrs_hashtree(layer: u32, tree: u64, height: u32, index: u32) -> Adrs {
-    [layer, (tree >> 32) as u32, tree as u32, ADRS_HASHTREE, 0, height, index, 0]
+    [
+        layer,
+        (tree >> 32) as u32,
+        tree as u32,
+        ADRS_HASHTREE,
+        0,
+        height,
+        index,
+        0,
+    ]
 }
 
 #[inline]
@@ -110,7 +137,11 @@ impl HashCtx {
         let mut pad = [0u32; 16];
         pad[0] = 0x8000_0000;
         pad[15] = 128 * 8;
-        HashCtx { pub_seed: *pub_seed, prf_mid: tagged_midstate(3, pub_seed), pad128: BlockSchedule::new(&pad) }
+        HashCtx {
+            pub_seed: *pub_seed,
+            prf_mid: tagged_midstate(3, pub_seed),
+            pad128: BlockSchedule::new(&pad),
+        }
     }
 
     /// `out[i] = PRF(PUB_SEED, adrs[i])`.
@@ -122,7 +153,14 @@ impl HashCtx {
 
     /// `out[i] = RAND_HASH(left[i], right[i], PUB_SEED, adrs[i])`
     /// (RFC 8391 Algorithm 7). The keyAndMask word of `adrs` is ignored.
-    pub fn rand_hash(&self, adrs: &[Adrs], left: &[Node], right: &[Node], out: &mut [Node], s: &mut Scratch) {
+    pub fn rand_hash(
+        &self,
+        adrs: &[Adrs],
+        left: &[Node],
+        right: &[Node],
+        out: &mut [Node],
+        s: &mut Scratch,
+    ) {
         let n = adrs.len();
         debug_assert!(left.len() == n && right.len() == n && out.len() == n);
         s.adrs.clear();
@@ -137,18 +175,29 @@ impl HashCtx {
         let (adrs3, prf_out) = (&s.adrs, &mut s.prf_out);
         s.b1.clear();
         s.b1.extend(adrs3.iter().map(block_96));
-        sha256::compress_batch(CvIn::Shared(&self.prf_mid), &[BlockIn::PerJob(&s.b1)], prf_out);
+        sha256::compress_batch(
+            CvIn::Shared(&self.prf_mid),
+            &[BlockIn::PerJob(&s.b1)],
+            prf_out,
+        );
         let (keys, rest) = prf_out.split_at(n);
         let (bm0, bm1) = rest.split_at(n);
         s.b1.clear();
         s.b2.clear();
         for i in 0..n {
             s.b1.push(block_tagged(1, &keys[i]));
-            s.b2.push(block_pair(&xor(&left[i], &bm0[i]), &xor(&right[i], &bm1[i])));
+            s.b2.push(block_pair(
+                &xor(&left[i], &bm0[i]),
+                &xor(&right[i], &bm1[i]),
+            ));
         }
         sha256::compress_batch(
             CvIn::Shared(&IV),
-            &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2), BlockIn::SharedScheduled(&self.pad128)],
+            &[
+                BlockIn::PerJob(&s.b1),
+                BlockIn::PerJob(&s.b2),
+                BlockIn::SharedScheduled(&self.pad128),
+            ],
             out,
         );
     }
@@ -166,7 +215,11 @@ impl HashCtx {
             }));
         }
         s.prf_out.resize(2 * n, [0; 8]);
-        sha256::compress_batch(CvIn::Shared(&self.prf_mid), &[BlockIn::PerJob(&s.b1)], &mut s.prf_out);
+        sha256::compress_batch(
+            CvIn::Shared(&self.prf_mid),
+            &[BlockIn::PerJob(&s.b1)],
+            &mut s.prf_out,
+        );
         let (keys, masks) = s.prf_out.split_at(n);
         s.b1.clear();
         s.b2.clear();
@@ -174,7 +227,11 @@ impl HashCtx {
             s.b1.push(block_tagged(0, &keys[i]));
             s.b2.push(block_96(&xor(&vals[i], &masks[i])));
         }
-        sha256::compress_batch(CvIn::Shared(&IV), &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2)], out);
+        sha256::compress_batch(
+            CvIn::Shared(&IV),
+            &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2)],
+            out,
+        );
     }
 
     /// Advances WOTS+ chains (RFC 8391 Algorithm 2, batched).
@@ -210,7 +267,11 @@ impl HashCtx {
                 }));
             }
             s.prf_out.resize(2 * a, [0; 8]);
-            sha256::compress_batch(CvIn::Shared(&self.prf_mid), &[BlockIn::PerJob(&s.b1)], &mut s.prf_out);
+            sha256::compress_batch(
+                CvIn::Shared(&self.prf_mid),
+                &[BlockIn::PerJob(&s.b1)],
+                &mut s.prf_out,
+            );
             let (keys, masks) = s.prf_out.split_at(a);
             s.b1.clear();
             s.b2.clear();
@@ -219,7 +280,11 @@ impl HashCtx {
                 s.b2.push(block_96(&xor(&values[i as usize], &masks[k])));
             }
             s.out.resize(a, [0; 8]);
-            sha256::compress_batch(CvIn::Shared(&IV), &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2)], &mut s.out);
+            sha256::compress_batch(
+                CvIn::Shared(&IV),
+                &[BlockIn::PerJob(&s.b1), BlockIn::PerJob(&s.b2)],
+                &mut s.out,
+            );
             for (k, &i) in act.iter().enumerate() {
                 let i = i as usize;
                 values[i] = s.out[k];
@@ -249,7 +314,10 @@ impl Drop for SecretCtx {
 
 impl SecretCtx {
     pub fn new(sk_seed: &Node, sk_prf: &Node) -> Self {
-        SecretCtx { keygen_mid: tagged_midstate(4, sk_seed), prf_mid: tagged_midstate(3, sk_prf) }
+        SecretCtx {
+            keygen_mid: tagged_midstate(4, sk_seed),
+            prf_mid: tagged_midstate(3, sk_prf),
+        }
     }
 
     /// WOTS+ secret keys: `out[i] = PRF_keygen(SK_SEED, PUB_SEED ‖ adrs[i])`
@@ -259,7 +327,10 @@ impl SecretCtx {
         s.b1.extend(adrs.iter().map(|a| block_pair(&ctx.pub_seed, a)));
         sha256::compress_batch(
             CvIn::Shared(&self.keygen_mid),
-            &[BlockIn::PerJob(&s.b1), BlockIn::SharedScheduled(&ctx.pad128)],
+            &[
+                BlockIn::PerJob(&s.b1),
+                BlockIn::SharedScheduled(&ctx.pad128),
+            ],
             out,
         );
     }
@@ -282,7 +353,10 @@ fn idx_words(idx: u64) -> Node {
 ///  = SHA-256(toByte(2,32) ‖ r ‖ root ‖ toByte(idx,32) ‖ msg)`.
 pub fn hash_message(r: &Node, root: &Node, idx: u64, msg: &[u8]) -> Node {
     let mut cv = IV;
-    sha256::compress(&mut cv, &[block_tagged(2, r), block_pair(root, &idx_words(idx))]);
+    sha256::compress(
+        &mut cv,
+        &[block_tagged(2, r), block_pair(root, &idx_words(idx))],
+    );
     let full = msg.len() / 64 * 64;
     sha256::compress_bytes(&mut cv, &msg[..full]);
     let rest = &msg[full..];
@@ -361,7 +435,11 @@ mod tests {
             buf[120..128].copy_from_slice(&0x1234_5678_9abcu64.to_be_bytes());
             buf.extend_from_slice(&msg);
             let want = sha256::sha256(&buf);
-            assert_eq!(node_to_bytes(&hash_message(&r, &root, 0x1234_5678_9abc, &msg)), want, "len {len}");
+            assert_eq!(
+                node_to_bytes(&hash_message(&r, &root, 0x1234_5678_9abc, &msg)),
+                want,
+                "len {len}"
+            );
         }
     }
 }

@@ -25,7 +25,9 @@ fn chunk_len(threads: usize, n: usize) -> usize {
 pub(crate) fn run(threads: usize, f: &(dyn Fn(usize, &mut [Cv]) + Sync), out: &mut [Cv]) {
     use rayon::prelude::*;
     let per = chunk_len(threads, out.len());
-    out.par_chunks_mut(per).enumerate().for_each(|(i, chunk)| f(i * per, chunk));
+    out.par_chunks_mut(per)
+        .enumerate()
+        .for_each(|(i, chunk)| f(i * per, chunk));
 }
 
 /// Runs `f(start, chunk)` over contiguous chunks of `out` on up to

@@ -7,7 +7,15 @@ use crate::wots::{self, ChainSlot};
 
 /// Compresses `count` WOTS+ public keys (leaf-major in `pks`, which is
 /// overwritten) with L-trees. Leaf `l` uses L-tree address `first + l`.
-pub fn ltrees(ctx: &HashCtx, layer: u32, tree: u64, first: u32, count: u32, pks: &mut [Node], s: &mut Scratch) -> Vec<Node> {
+pub fn ltrees(
+    ctx: &HashCtx,
+    layer: u32,
+    tree: u64,
+    first: u32,
+    count: u32,
+    pks: &mut [Node],
+    s: &mut Scratch,
+) -> Vec<Node> {
     let count = count as usize;
     debug_assert_eq!(pks.len(), count * WOTS_LEN);
     let mut len = WOTS_LEN;
@@ -82,16 +90,28 @@ pub fn leaves(
                 slots.push((first + l, vec![[0; 8]; per * WOTS_LEN]));
             }
             let stride = c.stride as u32;
-            wots::public_keys(ctx, sctx, layer, tree, first, count, s, |l, chain, pos, v| {
-                let l = l as u32;
-                if l >= lo && pos % stride == 0 {
-                    slots[(l - lo) as usize].1[chain * per + (pos / stride) as usize] = *v;
-                }
-            })
+            wots::public_keys(
+                ctx,
+                sctx,
+                layer,
+                tree,
+                first,
+                count,
+                s,
+                |l, chain, pos, v| {
+                    let l = l as u32;
+                    if l >= lo && pos % stride == 0 {
+                        slots[(l - lo) as usize].1[chain * per + (pos / stride) as usize] = *v;
+                    }
+                },
+            )
         }
     };
     let lv = ltrees(ctx, layer, tree, first, count, &mut pks, s);
-    let slots = slots.into_iter().map(|(l, v)| (l, ChainSlot::new(v.into_boxed_slice()))).collect();
+    let slots = slots
+        .into_iter()
+        .map(|(l, v)| (l, ChainSlot::new(v.into_boxed_slice())))
+        .collect();
     (lv, slots)
 }
 
@@ -134,15 +154,38 @@ pub fn hash_up(
 
 /// `RAND_HASH` of two siblings into their parent at `height + 1`, index
 /// `parent_index`.
-pub fn parent(ctx: &HashCtx, layer: u32, tree: u64, height: u32, parent_index: u32, l: &Node, r: &Node, s: &mut Scratch) -> Node {
+pub fn parent(
+    ctx: &HashCtx,
+    layer: u32,
+    tree: u64,
+    height: u32,
+    parent_index: u32,
+    l: &Node,
+    r: &Node,
+    s: &mut Scratch,
+) -> Node {
     let mut out = [[0; 8]];
-    ctx.rand_hash(&[adrs_hashtree(layer, tree, height, parent_index)], &[*l], &[*r], &mut out, s);
+    ctx.rand_hash(
+        &[adrs_hashtree(layer, tree, height, parent_index)],
+        &[*l],
+        &[*r],
+        &mut out,
+        s,
+    );
     out[0]
 }
 
 /// Root from a leaf and its authentication path (RFC 8391 Algorithm 13,
 /// last loop).
-pub fn root_from_auth(ctx: &HashCtx, layer: u32, tree: u64, leaf: u32, leaf_node: &Node, auth: &[Node], s: &mut Scratch) -> Node {
+pub fn root_from_auth(
+    ctx: &HashCtx,
+    layer: u32,
+    tree: u64,
+    leaf: u32,
+    leaf_node: &Node,
+    auth: &[Node],
+    s: &mut Scratch,
+) -> Node {
     let mut node = *leaf_node;
     for (k, a) in auth.iter().enumerate() {
         let i = leaf >> k;
@@ -164,7 +207,10 @@ pub struct TreeNodes {
 
 impl TreeNodes {
     pub fn new(height: u32) -> Self {
-        TreeNodes { height, nodes: vec![[0; 8]; (2usize << height) - 1] }
+        TreeNodes {
+            height,
+            nodes: vec![[0; 8]; (2usize << height) - 1],
+        }
     }
 
     #[inline]

@@ -2,8 +2,8 @@
 
 use sha2::Digest;
 use xmss_mt::sha256::{
-    Block, IV, block_from_bytes, block_from_halves, block_to_bytes, compress, cv_from_bytes, cv_to_bytes, midstate,
-    scalar, sha256,
+    Block, IV, block_from_bytes, block_from_halves, block_to_bytes, compress, cv_from_bytes,
+    cv_to_bytes, midstate, scalar, sha256,
 };
 
 fn hex(b: &[u8]) -> String {
@@ -25,15 +25,25 @@ fn sha256_fips_180_4_vectors() {
         ),
     ];
     for (msg, want) in cases {
-        assert_eq!(hex(&sha256(msg)), want, "message {:?}", String::from_utf8_lossy(msg));
+        assert_eq!(
+            hex(&sha256(msg)),
+            want,
+            "message {:?}",
+            String::from_utf8_lossy(msg)
+        );
     }
     let million_a = vec![b'a'; 1_000_000];
-    assert_eq!(hex(&sha256(&million_a)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    assert_eq!(
+        hex(&sha256(&million_a)),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
 }
 
 #[test]
 fn sha256_one_shot_matches_sha2_all_lengths() {
-    let data: Vec<u8> = (0..1000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let data: Vec<u8> = (0..1000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
     for len in 0..=600 {
         let want = sha2::Sha256::digest(&data[..len]);
         assert_eq!(sha256(&data[..len]), want.as_slice(), "len {len}");

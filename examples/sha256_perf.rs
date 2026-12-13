@@ -25,8 +25,9 @@ fn soa(what: &str, iters: u64) -> usize {
         ($m:ident, $n:literal) => {{
             let mut st: [[$m::V; 8]; $n] =
                 core::array::from_fn(|i| $m::splat_cv(&core::array::from_fn(|j| cv[j] ^ i as u32)));
-            let w: [[$m::V; 16]; $n] =
-                core::array::from_fn(|i| $m::splat_block(&core::array::from_fn(|j| blk[j] ^ i as u32)));
+            let w: [[$m::V; 16]; $n] = core::array::from_fn(|i| {
+                $m::splat_block(&core::array::from_fn(|j| blk[j] ^ i as u32))
+            });
             for _ in 0..iters {
                 match variant {
                     "shared" => $m::compress_shared_n::<$n>(&mut st, core::hint::black_box(&sched)),
@@ -56,11 +57,17 @@ fn soa(what: &str, iters: u64) -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let what = args.get(1).map(String::as_str).unwrap_or("soa-z1");
-    let iters: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+    let iters: u64 = args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1_000_000);
     if what.starts_with("soa-") {
         #[cfg(target_arch = "x86_64")]
         {
-            assert!(xmss_mt::sha256::Kernel::Ymm8.is_supported(), "needs AVX-512VL");
+            assert!(
+                xmss_mt::sha256::Kernel::Ymm8.is_supported(),
+                "needs AVX-512VL"
+            );
             // SAFETY: AVX-512F/VL support asserted above.
             let lanes = unsafe { soa(what, iters) };
             println!("{what}: {iters} calls x {lanes} lanes");
@@ -68,13 +75,24 @@ fn main() {
         return;
     }
     let (kname, shape) = what.rsplit_once('-').expect("<kernel>-<prf|chain>");
-    let k = Kernel::ALL.into_iter().find(|k| k.name() == kname).expect("unknown kernel");
+    let k = Kernel::ALL
+        .into_iter()
+        .find(|k| k.name() == kname)
+        .expect("unknown kernel");
     let p = Planner::only(k).expect("unsupported kernel");
     let n = k.lanes() * 16;
-    let cvs: Vec<Cv> = (0..n).map(|j| core::array::from_fn(|i| (i * 31 + j) as u32)).collect();
-    let blocks: Vec<Block> = (0..n).map(|j| core::array::from_fn(|i| (i * 17 + j * 5) as u32)).collect();
+    let cvs: Vec<Cv> = (0..n)
+        .map(|j| core::array::from_fn(|i| (i * 31 + j) as u32))
+        .collect();
+    let blocks: Vec<Block> = (0..n)
+        .map(|j| core::array::from_fn(|i| (i * 17 + j * 5) as u32))
+        .collect();
     let mut out = vec![[0u32; 8]; n];
-    let cv = if shape == "chain" { CvIn::PerJob(&cvs) } else { CvIn::Shared(&cvs[0]) };
+    let cv = if shape == "chain" {
+        CvIn::PerJob(&cvs)
+    } else {
+        CvIn::Shared(&cvs[0])
+    };
     let calls = iters / 16;
     for _ in 0..calls {
         p.compress_batch(cv, &[BlockIn::PerJob(&blocks)], &mut out);

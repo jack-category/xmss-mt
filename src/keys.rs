@@ -3,7 +3,9 @@
 use zeroize::Zeroize;
 
 use crate::Error;
-use crate::hash::{HashCtx, Node, Scratch, SecretCtx, hash_message, node_from_bytes, node_to_bytes, write_node};
+use crate::hash::{
+    HashCtx, Node, Scratch, SecretCtx, hash_message, node_from_bytes, node_to_bytes, write_node,
+};
 use crate::params::{Family, N, PK_BYTES, Params, WOTS_LEN};
 use crate::sha256;
 use crate::tree::{self, root_from_auth};
@@ -27,7 +29,11 @@ impl PublicKey {
         if oid != params.oid {
             return Err(Error::UnknownOid(oid));
         }
-        Ok(PublicKey { params, root: node_from_bytes(&b[4..]), pub_seed: node_from_bytes(&b[4 + N..]) })
+        Ok(PublicKey {
+            params,
+            root: node_from_bytes(&b[4..]),
+            pub_seed: node_from_bytes(&b[4 + N..]),
+        })
     }
 
     /// Decodes a public key of a standard set in `family`, taking the
@@ -85,7 +91,9 @@ impl Drop for SecretKey {
 
 impl std::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretKey").field("params", &self.params).finish_non_exhaustive()
+        f.debug_struct("SecretKey")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
     }
 }
 
@@ -96,7 +104,12 @@ pub const SK_BYTES: usize = 8 + 1 + 4 + 4 + 4 * N;
 impl SecretKey {
     /// Deterministic key generation from the three seeds (the order used by
     /// xmss-reference and liboqs). Computes the top-layer tree.
-    pub fn from_seeds(params: Params, sk_seed: &[u8; N], sk_prf: &[u8; N], pub_seed: &[u8; N]) -> Self {
+    pub fn from_seeds(
+        params: Params,
+        sk_seed: &[u8; N],
+        sk_prf: &[u8; N],
+        pub_seed: &[u8; N],
+    ) -> Self {
         let mut sk = SecretKey {
             params,
             sk_seed: node_from_bytes(sk_seed),
@@ -130,7 +143,11 @@ impl SecretKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey { params: self.params, root: self.root, pub_seed: self.pub_seed }
+        PublicKey {
+            params: self.params,
+            root: self.root,
+            pub_seed: self.pub_seed,
+        }
     }
 
     pub(crate) fn secret_ctx(&self) -> SecretCtx {
@@ -163,12 +180,22 @@ impl SecretKey {
         };
         let oid = u32::from_be_bytes(b[9..13].try_into().unwrap());
         let (h, d) = (b[13] as u32, b[14] as u32);
-        let params = if oid == 0 { Params::custom(h, d)? } else { Params::from_oid(family, oid)? };
+        let params = if oid == 0 {
+            Params::custom(h, d)?
+        } else {
+            Params::from_oid(family, oid)?
+        };
         if params.h != h || params.d != d {
             return Err(Error::InvalidParams);
         }
         let n = |i: usize| node_from_bytes(&b[17 + i * N..]);
-        Ok(SecretKey { params, sk_seed: n(0), sk_prf: n(1), pub_seed: n(2), root: n(3) })
+        Ok(SecretKey {
+            params,
+            sk_seed: n(0),
+            sk_prf: n(1),
+            pub_seed: n(2),
+            root: n(3),
+        })
     }
 }
 
@@ -186,12 +213,21 @@ pub fn verify(pk: &PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     let ctx = HashCtx::new(&pk.pub_seed);
     let (idx, root0) = bottom_root(pk, &ctx, msg, sig)?;
     let node = upper_root(pk, &ctx, idx, root0, sig);
-    if node == pk.root { Ok(()) } else { Err(Error::InvalidSignature) }
+    if node == pk.root {
+        Ok(())
+    } else {
+        Err(Error::InvalidSignature)
+    }
 }
 
 /// Checks the index and computes the root of the bottom-layer subtree from
 /// the message and the signature's first layer.
-fn bottom_root(pk: &PublicKey, ctx: &HashCtx, msg: &[u8], sig: &[u8]) -> Result<(u64, Node), Error> {
+fn bottom_root(
+    pk: &PublicKey,
+    ctx: &HashCtx,
+    msg: &[u8],
+    sig: &[u8],
+) -> Result<(u64, Node), Error> {
     let p = &pk.params;
     let idx = signature_index(p, sig)?;
     if p.h < 64 && idx >= p.max_signatures() {
@@ -209,7 +245,12 @@ fn layer_root(p: &Params, ctx: &HashCtx, idx: u64, layer: u32, msg: &Node, bytes
     let mut s = Scratch::default();
     let tree = p.tree_index(idx, layer);
     let leaf = p.leaf_index(idx, layer);
-    let nodes: Vec<Node> = bytes[..p.layer_bytes()].as_chunks::<N>().0.iter().map(|c| node_from_bytes(c)).collect();
+    let nodes: Vec<Node> = bytes[..p.layer_bytes()]
+        .as_chunks::<N>()
+        .0
+        .iter()
+        .map(|c| node_from_bytes(c))
+        .collect();
     let (wsig, auth) = nodes.split_at(WOTS_LEN);
     let mut pk_ots = wots::pk_from_sig(ctx, layer, tree, leaf, wsig, msg, &mut s);
     let leaf_node = tree::ltrees(ctx, layer, tree, leaf, 1, &mut pk_ots, &mut s)[0];
@@ -254,7 +295,11 @@ struct Verified {
 impl Verifier {
     pub fn new(pk: PublicKey) -> Self {
         let ctx = HashCtx::new(&pk.pub_seed);
-        Verifier { pk, ctx, cache: std::sync::RwLock::new([None, None]) }
+        Verifier {
+            pk,
+            ctx,
+            cache: std::sync::RwLock::new([None, None]),
+        }
     }
 
     pub fn public_key(&self) -> &PublicKey {
@@ -266,7 +311,11 @@ impl Verifier {
         let p = &self.pk.params;
         let (idx, root0) = bottom_root(&self.pk, &self.ctx, msg, sig)?;
         if p.d == 1 {
-            return if root0 == self.pk.root { Ok(()) } else { Err(Error::InvalidSignature) };
+            return if root0 == self.pk.root {
+                Ok(())
+            } else {
+                Err(Error::InvalidSignature)
+            };
         }
         let tree0 = p.tree_index(idx, 0);
         let upper = &sig[p.index_bytes() + N + p.layer_bytes()..];
@@ -283,12 +332,21 @@ impl Verifier {
         if upper_root(&self.pk, &self.ctx, idx, root0, sig) != self.pk.root {
             return Err(Error::InvalidSignature);
         }
-        let v = std::sync::Arc::new(Verified { tree0, root0, upper: upper.to_vec() });
+        let v = std::sync::Arc::new(Verified {
+            tree0,
+            root0,
+            upper: upper.to_vec(),
+        });
         let mut c = self.cache.write().unwrap();
         // Keep the newest two subtrees.
-        let slot = match c.iter().position(|e| e.as_ref().is_none_or(|e| e.tree0 == tree0)) {
+        let slot = match c
+            .iter()
+            .position(|e| e.as_ref().is_none_or(|e| e.tree0 == tree0))
+        {
             Some(i) => i,
-            None => (0..2).min_by_key(|&i| c[i].as_ref().map_or(0, |e| e.tree0)).unwrap(),
+            None => (0..2)
+                .min_by_key(|&i| c[i].as_ref().map_or(0, |e| e.tree0))
+                .unwrap(),
         };
         c[slot] = Some(v);
         Ok(())

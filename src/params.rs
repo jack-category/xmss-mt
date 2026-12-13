@@ -86,7 +86,13 @@ impl Params {
         if d == 0 || h == 0 || !h.is_multiple_of(d) || h > 60 || h / d > 20 {
             return Err(Error::InvalidParams);
         }
-        Ok(Params { name: "custom", family: Family::XmssMt, oid: 0, h, d })
+        Ok(Params {
+            name: "custom",
+            family: Family::XmssMt,
+            oid: 0,
+            h,
+            d,
+        })
     }
 
     /// Height of each subtree (h / d).
@@ -150,7 +156,11 @@ impl Params {
 
 impl std::fmt::Display for Params {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.oid == 0 { write!(f, "custom h={} d={}", self.h, self.d) } else { f.write_str(self.name) }
+        if self.oid == 0 {
+            write!(f, "custom h={} d={}", self.h, self.d)
+        } else {
+            f.write_str(self.name)
+        }
     }
 }
 

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use xmss_mt::{
-    Error, FileIndexLog, IndexLog, LogError, MemoryIndexLog, Params, SecretKey, Signer, SignerConfig, signature_index,
-    verify,
+    Error, FileIndexLog, IndexLog, LogError, MemoryIndexLog, Params, SecretKey, Signer,
+    SignerConfig, signature_index, verify,
 };
 
 fn key(p: Params, tag: u8) -> SecretKey {
@@ -21,7 +21,15 @@ fn msg(i: u64) -> Vec<u8> {
 fn fresh_sig(sk: &SecretKey, idx: u64, m: &[u8]) -> Vec<u8> {
     let log = MemoryIndexLog::new();
     log.advance(&sk.public_key().key_id(), None, idx).unwrap();
-    let s = Signer::open(sk, log, SignerConfig { chain_stride: None, ..Default::default() }).unwrap();
+    let s = Signer::open(
+        sk,
+        log,
+        SignerConfig {
+            chain_stride: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     s.sign(m).unwrap()
 }
 
@@ -40,14 +48,23 @@ enum Maint {
 fn exhaust(p: Params, stride: Option<u8>, maint: Maint) {
     let sk = key(p, 7);
     let pk = sk.public_key();
-    let cfg = SignerConfig { chain_stride: stride, reserve_chunk: 5, reserve_low_water: 2, ..Default::default() };
+    let cfg = SignerConfig {
+        chain_stride: stride,
+        reserve_chunk: 5,
+        reserve_low_water: 2,
+        ..Default::default()
+    };
     let signer = Signer::create(&sk, MemoryIndexLog::new(), cfg).unwrap();
     for i in 0..p.max_signatures() {
         let m = msg(i);
         let sig = signer.sign(&m).unwrap();
         assert_eq!(signature_index(&p, &sig).unwrap(), i);
         verify(&pk, &m, &sig).unwrap_or_else(|e| panic!("{p} {stride:?} {maint:?} idx {i}: {e}"));
-        assert_eq!(sig, fresh_sig(&sk, i, &m), "{p} {stride:?} {maint:?} idx {i}");
+        assert_eq!(
+            sig,
+            fresh_sig(&sk, i, &m),
+            "{p} {stride:?} {maint:?} idx {i}"
+        );
         match maint {
             Maint::None => {}
             Maint::All => signer.maintain_all(),
@@ -79,13 +96,19 @@ fn exhaust_tiny_keys() {
 #[test]
 fn sequential_20_4_against_vectors() {
     let v: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/sig_xmssmt_sha2_20_4_256.json"))
-            .unwrap(),
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/sig_xmssmt_sha2_20_4_256.json"
+        ))
+        .unwrap(),
     )
     .unwrap();
     let hex = |s: &serde_json::Value| -> Vec<u8> {
         let s = s.as_str().unwrap();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     };
     let seed = |k: &str| -> [u8; 32] { hex(&v[k]).try_into().unwrap() };
     let p = Params::XMSSMT_SHA2_20_4_256;
@@ -93,10 +116,18 @@ fn sequential_20_4_against_vectors() {
     let pk = sk.public_key();
     let mut want = std::collections::HashMap::new();
     for e in v["signatures"].as_array().unwrap() {
-        want.entry(e["idx"].as_u64().unwrap()).or_insert((hex(&e["msg"]), hex(&e["sig"])));
+        want.entry(e["idx"].as_u64().unwrap())
+            .or_insert((hex(&e["msg"]), hex(&e["sig"])));
     }
-    let signer = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig { chain_stride: Some(2), ..Default::default() })
-        .unwrap();
+    let signer = Signer::create(
+        &sk,
+        MemoryIndexLog::new(),
+        SignerConfig {
+            chain_stride: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let maint = signer.spawn_maintenance();
     let mut matched = 0;
     for i in 0..2100u64 {
@@ -122,7 +153,11 @@ fn restart_skips_reserved_indices() {
     let sk = key(p, 3);
     let pk = sk.public_key();
     let log = Arc::new(MemoryIndexLog::new());
-    let cfg = SignerConfig { reserve_chunk: 10, reserve_low_water: 3, ..Default::default() };
+    let cfg = SignerConfig {
+        reserve_chunk: 10,
+        reserve_low_water: 3,
+        ..Default::default()
+    };
     let mut used = HashSet::new();
     let mut last = None;
     {
@@ -153,7 +188,10 @@ fn restart_skips_reserved_indices() {
 fn unknown_key_state_and_double_create() {
     let p = Params::custom(6, 2).unwrap();
     let sk = key(p, 1);
-    assert!(matches!(Signer::open(&sk, MemoryIndexLog::new(), SignerConfig::default()), Err(Error::UnknownKeyState)));
+    assert!(matches!(
+        Signer::open(&sk, MemoryIndexLog::new(), SignerConfig::default()),
+        Err(Error::UnknownKeyState)
+    ));
     let log = Arc::new(MemoryIndexLog::new());
     let _s = Signer::create(&sk, log.clone(), SignerConfig::default()).unwrap();
     assert!(Signer::create(&sk, log.clone(), SignerConfig::default()).is_err());
@@ -193,14 +231,21 @@ fn conflicting_writer_poisons() {
     let sk = key(p, 11);
     let id = sk.public_key().key_id();
     let log = Arc::new(MemoryIndexLog::new());
-    let cfg = SignerConfig { reserve_chunk: 3, reserve_low_water: 1, ..Default::default() };
+    let cfg = SignerConfig {
+        reserve_chunk: 3,
+        reserve_low_water: 1,
+        ..Default::default()
+    };
     let s = Signer::create(&sk, log.clone(), cfg).unwrap();
     for i in 0..3 {
         s.sign(&msg(i)).unwrap();
     }
     // Someone else moves the high-water mark (e.g. a second process).
     log.advance(&id, Some(3), 100).unwrap();
-    assert!(matches!(s.sign(b"x"), Err(Error::Log(LogError::Conflict { .. }))));
+    assert!(matches!(
+        s.sign(b"x"),
+        Err(Error::Log(LogError::Conflict { .. }))
+    ));
     assert!(matches!(s.sign(b"y"), Err(Error::Poisoned)));
 }
 
@@ -209,7 +254,11 @@ fn concurrent_signing_with_background_maintenance() {
     let p = Params::custom(20, 4).unwrap();
     let sk = key(p, 5);
     let pk = sk.public_key();
-    let cfg = SignerConfig { reserve_chunk: 64, reserve_low_water: 32, ..Default::default() };
+    let cfg = SignerConfig {
+        reserve_chunk: 64,
+        reserve_low_water: 32,
+        ..Default::default()
+    };
     let s = Arc::new(Signer::create(&sk, MemoryIndexLog::new(), cfg).unwrap());
     let _m = s.spawn_maintenance();
     let threads: Vec<_> = (0..4)
@@ -268,7 +317,11 @@ fn file_index_log() {
     let p = Params::custom(10, 2).unwrap();
     let sk = key(p, 4);
     let id = sk.public_key().key_id();
-    let cfg = SignerConfig { reserve_chunk: 16, reserve_low_water: 4, ..Default::default() };
+    let cfg = SignerConfig {
+        reserve_chunk: 16,
+        reserve_low_water: 4,
+        ..Default::default()
+    };
     {
         let log = FileIndexLog::open(&path).unwrap();
         assert!(matches!(FileIndexLog::open(&path), Err(LogError::Locked)));
@@ -281,7 +334,10 @@ fn file_index_log() {
         let log = FileIndexLog::open(&path).unwrap();
         let high = log.load(&id).unwrap().unwrap();
         assert!((40..=48).contains(&high), "high {high}");
-        assert!(matches!(log.load(&key(p, 5).public_key().key_id()), Err(LogError::WrongKey)));
+        assert!(matches!(
+            log.load(&key(p, 5).public_key().key_id()),
+            Err(LogError::WrongKey)
+        ));
         high
     };
     // A torn write damages at most the slot being written: corrupt the

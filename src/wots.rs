@@ -40,13 +40,23 @@ pub fn public_keys(
     }
     let start = vec![0u8; n];
     let steps = vec![(W - 1) as u8; n];
-    ctx.chains(&adrs, &start, &steps, &mut vals, s, |j, pos, v| capture(j / WOTS_LEN, j % WOTS_LEN, pos, v));
+    ctx.chains(&adrs, &start, &steps, &mut vals, s, |j, pos, v| {
+        capture(j / WOTS_LEN, j % WOTS_LEN, pos, v)
+    });
     vals
 }
 
 /// WOTS+ signature of digest `m` with OTS key (layer, tree, leaf), computed
 /// from the secret key.
-pub fn sign(ctx: &HashCtx, sctx: &SecretCtx, layer: u32, tree: u64, leaf: u32, m: &Node, s: &mut Scratch) -> Vec<Node> {
+pub fn sign(
+    ctx: &HashCtx,
+    sctx: &SecretCtx,
+    layer: u32,
+    tree: u64,
+    leaf: u32,
+    m: &Node,
+    s: &mut Scratch,
+) -> Vec<Node> {
     let adrs = leaf_chain_adrs(layer, tree, leaf, 1);
     let mut vals = vec![[0u32; 8]; WOTS_LEN];
     sctx.wots_sk(ctx, &adrs, &mut vals, s);
@@ -81,7 +91,15 @@ pub fn advance_to(
 }
 
 /// WOTS+ public key recovered from a signature (RFC 8391 Algorithm 6).
-pub fn pk_from_sig(ctx: &HashCtx, layer: u32, tree: u64, leaf: u32, sig: &[Node], m: &Node, s: &mut Scratch) -> Vec<Node> {
+pub fn pk_from_sig(
+    ctx: &HashCtx,
+    layer: u32,
+    tree: u64,
+    leaf: u32,
+    sig: &[Node],
+    m: &Node,
+    s: &mut Scratch,
+) -> Vec<Node> {
     debug_assert_eq!(sig.len(), WOTS_LEN);
     let adrs = leaf_chain_adrs(layer, tree, leaf, 1);
     let digits = wots_digits(m);

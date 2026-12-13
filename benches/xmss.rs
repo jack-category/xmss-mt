@@ -19,11 +19,16 @@ fn us(d: Duration) -> f64 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .collect();
     let params: Vec<Params> = if args.is_empty() {
         vec![Params::XMSSMT_SHA2_60_6_256, Params::XMSSMT_SHA2_60_12_256]
     } else {
-        args.iter().map(|a| Params::from_name(a).unwrap_or_else(|| panic!("unknown params {a}"))).collect()
+        args.iter()
+            .map(|a| Params::from_name(a).unwrap_or_else(|| panic!("unknown params {a}")))
+            .collect()
     };
     let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into());
     println!("rayon threads: {threads}");
@@ -36,7 +41,10 @@ fn bench(p: Params) {
     println!("\n== {p} (sig {} bytes) ==", p.sig_bytes());
     let t = Instant::now();
     let sk = SecretKey::from_seeds(p, &[1; 32], &[2; 32], &[3; 32]);
-    println!("keygen (top tree):                 {:>10.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "keygen (top tree):                 {:>10.2} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
     let pk = sk.public_key();
 
     // Startup at a mid-tree index (worst-ish case: every layer mid-tree).
@@ -44,7 +52,11 @@ fn bench(p: Params) {
     for stride in [None, Some(16), Some(4), Some(2), Some(1)] {
         let log = MemoryIndexLog::new();
         log.advance(&pk.key_id(), None, start).unwrap();
-        let cfg = SignerConfig { chain_stride: stride, reserve_chunk: 1 << 20, ..Default::default() };
+        let cfg = SignerConfig {
+            chain_stride: stride,
+            reserve_chunk: 1 << 20,
+            ..Default::default()
+        };
         let t = Instant::now();
         let signer = Signer::open(&sk, log, cfg).unwrap();
         let open = t.elapsed();
@@ -84,8 +96,12 @@ fn bench(p: Params) {
         );
         assert!(verify(&pk, &msg, &sig).is_ok());
         let p50 = pct(&mut lat.clone(), 0.5);
-        let outliers: Vec<(u64, u32)> =
-            slow.iter().filter(|(_, e)| *e > 3 * p50).map(|&(l, e)| (l, us(e) as u32)).take(12).collect();
+        let outliers: Vec<(u64, u32)> = slow
+            .iter()
+            .filter(|(_, e)| *e > 3 * p50)
+            .map(|&(l, e)| (l, us(e) as u32))
+            .take(12)
+            .collect();
         if !outliers.is_empty() {
             println!("    > 3x p50 (bottom-tree leaf, us): {outliers:?}");
         }
@@ -111,7 +127,11 @@ fn bench(p: Params) {
             lat.push(t.elapsed());
         }
     }
-    println!("verify (full):     p50 {:>8.1} us  p99 {:>8.1} us", us(pct(&mut lat, 0.5)), us(pct(&mut lat, 0.99)));
+    println!(
+        "verify (full):     p50 {:>8.1} us  p99 {:>8.1} us",
+        us(pct(&mut lat, 0.5)),
+        us(pct(&mut lat, 0.99))
+    );
     let v = xmss_mt::Verifier::new(pk.clone());
     let mut lat = Vec::new();
     for _ in 0..8 {

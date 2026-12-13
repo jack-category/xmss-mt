@@ -193,20 +193,47 @@ struct State {
 }
 
 enum Job {
-    Chunk { layer: u32, tree: u64, first: u32, capture: Option<Capture>, siblings: Vec<Node> },
-    RootSig { layer: u32, below_tree: u64, msg: Node },
+    Chunk {
+        layer: u32,
+        tree: u64,
+        first: u32,
+        capture: Option<Capture>,
+        siblings: Vec<Node>,
+    },
+    RootSig {
+        layer: u32,
+        below_tree: u64,
+        msg: Node,
+    },
 }
 
 enum JobResult {
-    Chunk { layer: u32, tree: u64, chunk: Chunk, ancestors: Vec<Node> },
-    RootSig { layer: u32, below_tree: u64, sig: Vec<Node> },
+    Chunk {
+        layer: u32,
+        tree: u64,
+        chunk: Chunk,
+        ancestors: Vec<Node>,
+    },
+    RootSig {
+        layer: u32,
+        below_tree: u64,
+        sig: Vec<Node>,
+    },
 }
 
 impl KeyCtx {
     fn run(&self, job: Job, s: &mut Scratch) -> JobResult {
         match job {
-            Job::Chunk { layer, tree, first, capture, siblings } => {
-                let chunk = tree::chunk(&self.ctx, &self.sctx, layer, tree, first, self.chunk, capture, s);
+            Job::Chunk {
+                layer,
+                tree,
+                first,
+                capture,
+                siblings,
+            } => {
+                let chunk = tree::chunk(
+                    &self.ctx, &self.sctx, layer, tree, first, self.chunk, capture, s,
+                );
                 let base = self.chunk.trailing_zeros();
                 let mut i = first >> base;
                 let mut node = chunk.rows.last().unwrap()[0];
@@ -216,20 +243,40 @@ impl KeyCtx {
                     ancestors.push(node);
                     i >>= 1;
                 }
-                JobResult::Chunk { layer, tree, chunk, ancestors }
+                JobResult::Chunk {
+                    layer,
+                    tree,
+                    chunk,
+                    ancestors,
+                }
             }
-            Job::RootSig { layer, below_tree, msg } => {
+            Job::RootSig {
+                layer,
+                below_tree,
+                msg,
+            } => {
                 let th = self.params.tree_height();
                 let tree = below_tree >> th;
                 let leaf = (below_tree & (self.params.leaves_per_tree() as u64 - 1)) as u32;
                 let sig = wots::sign(&self.ctx, &self.sctx, layer, tree, leaf, &msg, s);
-                JobResult::RootSig { layer, below_tree, sig }
+                JobResult::RootSig {
+                    layer,
+                    below_tree,
+                    sig,
+                }
             }
         }
     }
 
     fn capture_for(&self, layer: u32) -> Option<Capture> {
-        if layer == 0 { self.stride.map(|stride| Capture { stride, from_leaf: 0 }) } else { None }
+        if layer == 0 {
+            self.stride.map(|stride| Capture {
+                stride,
+                from_leaf: 0,
+            })
+        } else {
+            None
+        }
     }
 
     fn per_chain(&self) -> usize {
@@ -250,15 +297,23 @@ impl State {
                 && !hi[0].root_sig_in_flight
             {
                 hi[0].root_sig_in_flight = true;
-                return Some(Job::RootSig { layer: j as u32, below_tree: b.tree, msg: *b.nodes.root() });
+                return Some(Job::RootSig {
+                    layer: j as u32,
+                    below_tree: b.tree,
+                    msg: *b.nodes.root(),
+                });
             }
         }
         // Next-tree chunks, bottom layer first. The bottom layer may run at
         // most `lookahead` leaves ahead of consumption (chain-cache memory).
         for j in 0..d {
             let consumed = self.consumed;
-            let Some(b) = self.layers[j].next.as_mut() else { continue };
-            let Some(c) = b.chunks.iter().position(|&c| c == ChunkState::Todo) else { continue };
+            let Some(b) = self.layers[j].next.as_mut() else {
+                continue;
+            };
+            let Some(c) = b.chunks.iter().position(|&c| c == ChunkState::Todo) else {
+                continue;
+            };
             let end = (c as u32 + 1) * k.chunk;
             if j == 0 && k.stride.is_some() && end > consumed + k.lookahead {
                 continue;
@@ -275,16 +330,29 @@ impl State {
                 level += 1;
                 i >>= 1;
             }
-            return Some(Job::Chunk { layer: j as u32, tree: b.tree, first, capture: k.capture_for(j as u32), siblings });
+            return Some(Job::Chunk {
+                layer: j as u32,
+                tree: b.tree,
+                first,
+                capture: k.capture_for(j as u32),
+                siblings,
+            });
         }
         None
     }
 
     fn commit(&mut self, k: &KeyCtx, r: JobResult, s: &mut Scratch) {
         match r {
-            JobResult::Chunk { layer, tree, chunk, ancestors } => {
+            JobResult::Chunk {
+                layer,
+                tree,
+                chunk,
+                ancestors,
+            } => {
                 let l = &mut self.layers[layer as usize];
-                let Some(b) = l.next.as_mut().filter(|b| b.tree == tree) else { return };
+                let Some(b) = l.next.as_mut().filter(|b| b.tree == tree) else {
+                    return;
+                };
                 let c = (chunk.first / k.chunk) as usize;
                 if b.chunks[c] == ChunkState::Done {
                     return;
@@ -308,10 +376,18 @@ impl State {
                     }
                 }
             }
-            JobResult::RootSig { layer, below_tree, sig } => {
+            JobResult::RootSig {
+                layer,
+                below_tree,
+                sig,
+            } => {
                 let j = layer as usize;
                 self.layers[j].root_sig_in_flight = false;
-                if self.layers[j - 1].next.as_ref().is_some_and(|b| b.tree == below_tree) {
+                if self.layers[j - 1]
+                    .next
+                    .as_ref()
+                    .is_some_and(|b| b.tree == below_tree)
+                {
                     self.layers[j].next_root_sig = Some((below_tree, sig));
                 }
             }
@@ -328,16 +404,32 @@ impl State {
             if self.layers[j].cur_tree == t {
                 continue;
             }
-            debug_assert_eq!(t, self.layers[j].cur_tree + 1, "indices advance one at a time");
+            debug_assert_eq!(
+                t,
+                self.layers[j].cur_tree + 1,
+                "indices advance one at a time"
+            );
             rolled = true;
-            let mut b = self.layers[j].next.take().expect("next tree exists while indices remain");
+            let mut b = self.layers[j]
+                .next
+                .take()
+                .expect("next tree exists while indices remain");
             debug_assert_eq!(b.tree, t);
             if !b.complete {
                 // Maintenance fell behind: finish the tree here.
                 for c in 0..b.chunks.len() {
                     if b.chunks[c] != ChunkState::Done {
                         let first = c as u32 * k.chunk;
-                        let ch = tree::chunk(&k.ctx, &k.sctx, j as u32, t, first, k.chunk, k.capture_for(j as u32), s);
+                        let ch = tree::chunk(
+                            &k.ctx,
+                            &k.sctx,
+                            j as u32,
+                            t,
+                            first,
+                            k.chunk,
+                            k.capture_for(j as u32),
+                            s,
+                        );
                         for (lv, row) in ch.rows.iter().enumerate() {
                             for (i, v) in row.iter().enumerate() {
                                 b.put(lv as u32, (first >> lv) + i as u32, *v);
@@ -367,7 +459,14 @@ impl State {
                 let up = &mut self.layers[j + 1];
                 up.root_sig = match up.next_root_sig.take() {
                     Some((bt, sig)) if bt == t => sig,
-                    _ => match k.run(Job::RootSig { layer: j as u32 + 1, below_tree: t, msg: root }, s) {
+                    _ => match k.run(
+                        Job::RootSig {
+                            layer: j as u32 + 1,
+                            below_tree: t,
+                            msg: root,
+                        },
+                        s,
+                    ) {
                         JobResult::RootSig { sig, .. } => sig,
                         _ => unreachable!(),
                     },
@@ -387,7 +486,11 @@ fn upper_bytes(k: &KeyCtx, layers: &[Layer], idx: u64) -> Vec<u8> {
     let mut out = vec![0u8; (p.d as usize - 1) * p.layer_bytes()];
     let mut o = 0;
     for (j, l) in layers.iter().enumerate().skip(1) {
-        for n in l.root_sig.iter().chain(l.cur.auth_path(p.leaf_index(idx, j as u32))) {
+        for n in l
+            .root_sig
+            .iter()
+            .chain(l.cur.auth_path(p.leaf_index(idx, j as u32)))
+        {
             write_node(&mut out[o..], n);
             o += N;
         }
@@ -441,7 +544,11 @@ impl Signer {
     /// signing resumes at the durable high-water mark (indices reserved but
     /// unused before a crash are skipped). Rebuilds all caches (parallel
     /// with the `rayon` feature).
-    pub fn open(sk: &SecretKey, log: impl IndexLog + 'static, cfg: SignerConfig) -> Result<Self, Error> {
+    pub fn open(
+        sk: &SecretKey,
+        log: impl IndexLog + 'static,
+        cfg: SignerConfig,
+    ) -> Result<Self, Error> {
         let key_id = sk.public_key().key_id();
         let start = log.load(&key_id)?.ok_or(Error::UnknownKeyState)?;
         Self::new(sk, Box::new(log), cfg, start, false)
@@ -453,7 +560,12 @@ impl Signer {
     /// highest index seen in published signatures plus a margin). Use only
     /// when the log was lost; [`Signer::open`] refuses keys without a record
     /// precisely so that a restored key cannot silently restart at 0.
-    pub fn open_with_floor(sk: &SecretKey, log: impl IndexLog + 'static, cfg: SignerConfig, floor: u64) -> Result<Self, Error> {
+    pub fn open_with_floor(
+        sk: &SecretKey,
+        log: impl IndexLog + 'static,
+        cfg: SignerConfig,
+        floor: u64,
+    ) -> Result<Self, Error> {
         let key_id = sk.public_key().key_id();
         let start = match log.load(&key_id)? {
             Some(h) if h >= floor => h,
@@ -471,15 +583,27 @@ impl Signer {
 
     /// Creates the index log record for a fresh key (fails if one exists)
     /// and opens a signer at index 0.
-    pub fn create(sk: &SecretKey, log: impl IndexLog + 'static, cfg: SignerConfig) -> Result<Self, Error> {
+    pub fn create(
+        sk: &SecretKey,
+        log: impl IndexLog + 'static,
+        cfg: SignerConfig,
+    ) -> Result<Self, Error> {
         let key_id = sk.public_key().key_id();
         if let Some(current) = log.load(&key_id)? {
-            return Err(Error::Log(LogError::Conflict { current: Some(current) }));
+            return Err(Error::Log(LogError::Conflict {
+                current: Some(current),
+            }));
         }
         Self::new(sk, Box::new(log), cfg, 0, true)
     }
 
-    fn new(sk: &SecretKey, log: Box<dyn IndexLog>, cfg: SignerConfig, start: u64, create: bool) -> Result<Self, Error> {
+    fn new(
+        sk: &SecretKey,
+        log: Box<dyn IndexLog>,
+        cfg: SignerConfig,
+        start: u64,
+        create: bool,
+    ) -> Result<Self, Error> {
         let params = sk.params;
         if start >= params.max_signatures() {
             return Err(Error::Exhausted);
@@ -506,13 +630,21 @@ impl Signer {
             let first = cfg.reserve_chunk.clamp(1, params.max_signatures());
             log.advance(&k.key_id, None, first)?;
         }
-        let limit = if create { cfg.reserve_chunk.clamp(1, params.max_signatures()) } else { start };
+        let limit = if create {
+            cfg.reserve_chunk.clamp(1, params.max_signatures())
+        } else {
+            start
+        };
         let inner = Arc::new(Inner {
             k,
             log,
             cfg,
             state: Mutex::new(state),
-            res: Mutex::new(Reservation { next: start, limit, poisoned: false }),
+            res: Mutex::new(Reservation {
+                next: start,
+                limit,
+                poisoned: false,
+            }),
             advance_lock: Mutex::new(()),
             wake: Mutex::new(Wake::default()),
             wake_cv: Condvar::new(),
@@ -572,7 +704,12 @@ impl Signer {
             let leaf = k.params.leaf_index(idx, 0);
             let chains = st.cur_chains.get_mut(leaf as usize).and_then(Option::take);
             st.consumed = st.consumed.max(leaf + 1);
-            Parts { idx, bottom: st.layers[0].cur.clone(), chains, upper: st.upper.clone() }
+            Parts {
+                idx,
+                bottom: st.layers[0].cur.clone(),
+                chains,
+                upper: st.upper.clone(),
+            }
         };
         let idx = parts.idx;
         inner.assemble(msg, &parts, out);
@@ -630,7 +767,11 @@ impl Signer {
                 }
             })
             .expect("spawn maintenance thread");
-        MaintenanceHandle { stop, inner: self.inner.clone(), thread: Some(thread) }
+        MaintenanceHandle {
+            stop,
+            inner: self.inner.clone(),
+            thread: Some(thread),
+        }
     }
 }
 
@@ -683,9 +824,17 @@ impl Inner {
             }
             (r.next, r.limit)
         };
-        let needed = if urgent { next >= limit } else { limit - next < self.cfg.reserve_low_water };
+        let needed = if urgent {
+            next >= limit
+        } else {
+            limit - next < self.cfg.reserve_low_water
+        };
         if !needed || limit >= max {
-            return if urgent && next >= limit { Err(Error::Exhausted) } else { Ok(()) };
+            return if urgent && next >= limit {
+                Err(Error::Exhausted)
+            } else {
+                Ok(())
+            };
         }
         let new = limit.saturating_add(self.cfg.reserve_chunk.max(1)).min(max);
         match self.log.advance(&self.k.key_id, Some(limit), new) {
@@ -697,7 +846,11 @@ impl Inner {
                 self.res.lock().unwrap().poisoned = true;
                 Err(Error::Log(e))
             }
-            Err(e) => Err(if urgent { Error::Log(e) } else { Error::ReservationUnavailable }),
+            Err(e) => Err(if urgent {
+                Error::Log(e)
+            } else {
+                Error::ReservationUnavailable
+            }),
         }
     }
 
@@ -706,7 +859,9 @@ impl Inner {
         drop(wiped);
         let reserved = {
             let r = self.res.lock().unwrap();
-            !r.poisoned && r.limit < self.k.params.max_signatures() && r.limit - r.next < self.cfg.reserve_low_water
+            !r.poisoned
+                && r.limit < self.k.params.max_signatures()
+                && r.limit - r.next < self.cfg.reserve_low_water
         };
         if reserved {
             let _ = self.extend(false);
@@ -773,7 +928,10 @@ fn build_state(k: &KeyCtx, start: u64) -> State {
     let mut layers: Vec<Layer> = Vec::with_capacity(d);
     for j in 0..d {
         let t = p.tree_index(start, j as u32);
-        let capture = (j == 0).then_some(()).and(k.stride).map(|stride| Capture { stride, from_leaf: leaf0 });
+        let capture = (j == 0).then_some(()).and(k.stride).map(|stride| Capture {
+            stride,
+            from_leaf: leaf0,
+        });
         let (nodes, slots) = tree::full_tree(&k.ctx, &k.sctx, h, j as u32, t, capture);
         for (leaf, slot) in slots {
             cur_chains[leaf as usize] = Some(slot);
@@ -791,7 +949,14 @@ fn build_state(k: &KeyCtx, start: u64) -> State {
     for j in 1..d {
         let below = layers[j - 1].cur_tree;
         let msg = *layers[j - 1].cur.root();
-        if let JobResult::RootSig { sig, .. } = k.run(Job::RootSig { layer: j as u32, below_tree: below, msg }, &mut s) {
+        if let JobResult::RootSig { sig, .. } = k.run(
+            Job::RootSig {
+                layer: j as u32,
+                below_tree: below,
+                msg,
+            },
+            &mut s,
+        ) {
             layers[j].root_sig = sig;
         }
     }

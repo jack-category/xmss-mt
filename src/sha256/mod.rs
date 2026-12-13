@@ -30,7 +30,9 @@ pub mod scalar;
 pub mod x86;
 
 pub use detect::{CpuFeatures, CpuKind, cpu_features};
-pub use planner::{CostModel, DEFAULT_PAR_MIN_JOBS, KernelCost, Plan, PlanStep, Planner, Shape, calibrate};
+pub use planner::{
+    CostModel, DEFAULT_PAR_MIN_JOBS, KernelCost, Plan, PlanStep, Planner, Shape, calibrate,
+};
 
 /// Chaining value / digest, SHA-256 word order.
 pub type Cv = [u32; 8];
@@ -73,7 +75,9 @@ pub struct BlockSchedule {
 
 impl BlockSchedule {
     pub fn new(block: &Block) -> Self {
-        BlockSchedule { wk: scalar::schedule_wk(block) }
+        BlockSchedule {
+            wk: scalar::schedule_wk(block),
+        }
     }
 }
 

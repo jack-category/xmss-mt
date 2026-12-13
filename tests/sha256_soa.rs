@@ -8,7 +8,10 @@ use xmss_mt::sha256::{Block, BlockSchedule, Cv, Kernel, scalar};
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 32) as u32
     }
 }
@@ -21,12 +24,20 @@ macro_rules! soa_test {
             const L: usize = $m::LANES;
             macro_rules! with_n {
                 ($n:literal) => {{
-                    let cvs: Vec<Cv> = (0..$n * L).map(|_| core::array::from_fn(|_| rng.next())).collect();
-                    let blocks: Vec<Block> = (0..$n * L).map(|_| core::array::from_fn(|_| rng.next())).collect();
+                    let cvs: Vec<Cv> = (0..$n * L)
+                        .map(|_| core::array::from_fn(|_| rng.next()))
+                        .collect();
+                    let blocks: Vec<Block> = (0..$n * L)
+                        .map(|_| core::array::from_fn(|_| rng.next()))
+                        .collect();
                     let shared: Block = core::array::from_fn(|_| rng.next());
                     let sched = BlockSchedule::new(&shared);
-                    let mut st: [[$m::V; 8]; $n] = core::array::from_fn(|g| $m::load_cvs(cvs[g * L..(g + 1) * L].try_into().unwrap()));
-                    let w: [[$m::V; 16]; $n] = core::array::from_fn(|g| $m::load_blocks(blocks[g * L..(g + 1) * L].try_into().unwrap()));
+                    let mut st: [[$m::V; 8]; $n] = core::array::from_fn(|g| {
+                        $m::load_cvs(cvs[g * L..(g + 1) * L].try_into().unwrap())
+                    });
+                    let w: [[$m::V; 16]; $n] = core::array::from_fn(|g| {
+                        $m::load_blocks(blocks[g * L..(g + 1) * L].try_into().unwrap())
+                    });
                     // Round trip through the transposes.
                     for g in 0..$n {
                         let mut back = [[0u32; 8]; L];
@@ -53,7 +64,9 @@ macro_rules! soa_test {
 
             // Single-state entry points and broadcast helpers.
             let cv: Cv = core::array::from_fn(|_| rng.next());
-            let blocks: Vec<Block> = (0..L).map(|_| core::array::from_fn(|_| rng.next())).collect();
+            let blocks: Vec<Block> = (0..L)
+                .map(|_| core::array::from_fn(|_| rng.next()))
+                .collect();
             let w = $m::load_blocks(blocks[..].try_into().unwrap());
             let mut a = $m::splat_cv(&cv);
             let mut b = a;

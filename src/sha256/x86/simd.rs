@@ -138,7 +138,11 @@ macro_rules! sha256_simd {
         /// Round `16j + T` for j in 1..4: schedule step then round.
         #[inline]
         #[target_feature(enable = $feat)]
-        fn step_sched<const N: usize, const T: usize>(s: &mut [[V; 8]; N], w: &mut [[V; 16]; N], k: &[u32; 16]) {
+        fn step_sched<const N: usize, const T: usize>(
+            s: &mut [[V; 8]; N],
+            w: &mut [[V; 16]; N],
+            k: &[u32; 16],
+        ) {
             for i in 0..N {
                 sched::<T>(&mut w[i]);
             }
@@ -168,7 +172,11 @@ macro_rules! sha256_simd {
         /// Schedule word `16j + T` (j >= 1) with K folded in, to memory.
         #[inline]
         #[target_feature(enable = $feat)]
-        fn expand_step<const N: usize, const T: usize>(w: &mut [V; 16], out: &mut [V], k: &[u32; 16]) {
+        fn expand_step<const N: usize, const T: usize>(
+            w: &mut [V; 16],
+            out: &mut [V],
+            k: &[u32; 16],
+        ) {
             sched::<T>(w);
             out[T] = add(w[T], splat(k[T]));
         }
@@ -357,7 +365,11 @@ macro_rules! sha256_simd {
         /// zeros and discarded). `PRE` (N = 1 only) selects the
         /// precomputed-schedule variant.
         #[target_feature(enable = $feat)]
-        pub(crate) fn batch<const N: usize, const PRE: bool>(jobs: &Jobs<'_>, start: usize, out: &mut [Cv]) {
+        pub(crate) fn batch<const N: usize, const PRE: bool>(
+            jobs: &Jobs<'_>,
+            start: usize,
+            out: &mut [Cv],
+        ) {
             let n = out.len();
             debug_assert!(n <= N * LANES && (!PRE || N == 1));
             let mut s: [[V; 8]; N] = match jobs.cv {
@@ -372,7 +384,8 @@ macro_rules! sha256_simd {
                     BlockSrc::Shared(sched) => compress_shared_body!(N, &mut s, sched),
                     BlockSrc::PerJob(blocks) => {
                         let blocks = &blocks[start..start + n];
-                        let w: [[V; 16]; N] = core::array::from_fn(|g| load_blocks_partial(group(blocks, g)));
+                        let w: [[V; 16]; N] =
+                            core::array::from_fn(|g| load_blocks_partial(group(blocks, g)));
                         if PRE {
                             compress_pre_body!(&mut s[0], &w[0])
                         } else {

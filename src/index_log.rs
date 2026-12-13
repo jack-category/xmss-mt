@@ -25,7 +25,9 @@ use crate::sha256;
 pub enum LogError {
     /// The stored value is not the `prev` the caller expected: another
     /// writer exists (or the log was rolled back). Fatal for the signer.
-    Conflict { current: Option<u64> },
+    Conflict {
+        current: Option<u64>,
+    },
     /// The log belongs to a different key.
     WrongKey,
     /// The log is unreadable.
@@ -39,7 +41,9 @@ pub enum LogError {
 impl std::fmt::Display for LogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LogError::Conflict { current } => write!(f, "conflicting high-water mark (stored {current:?})"),
+            LogError::Conflict { current } => {
+                write!(f, "conflicting high-water mark (stored {current:?})")
+            }
             LogError::WrongKey => f.write_str("log belongs to a different key"),
             LogError::Corrupt(m) => write!(f, "corrupt log: {m}"),
             LogError::Locked => f.write_str("log is locked by another user"),
@@ -113,7 +117,8 @@ impl IndexLog for MemoryIndexLog {
             return Err(LogError::Conflict { current: cur });
         }
         m.insert(*key, new);
-        self.advances.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.advances
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -186,7 +191,12 @@ impl FileIndexLog {
     /// Opens (creating if needed) the log file at `path` and locks it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
         let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
         file.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => LogError::Locked,
             std::fs::TryLockError::Error(e) => LogError::Io(e),
@@ -214,7 +224,10 @@ impl FileIndexLog {
             };
             Some(best)
         };
-        Ok(FileIndexLog { path, inner: Mutex::new(FileInner { file, cur }) })
+        Ok(FileIndexLog {
+            path,
+            inner: Mutex::new(FileInner { file, cur }),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -249,11 +262,19 @@ impl IndexLog for FileIndexLog {
                 both[SLOT..].copy_from_slice(&encode_slot(key, 0, new));
                 g.file.write_all_at(&both, 0)?;
                 g.file.sync_all()?;
-                let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let dir = self
+                    .path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
                 File::open(dir)?.sync_all()?;
                 g.cur = Some((*key, 0, new));
             }
-            (cur, _) => return Err(LogError::Conflict { current: cur.map(|c| c.2) }),
+            (cur, _) => {
+                return Err(LogError::Conflict {
+                    current: cur.map(|c| c.2),
+                });
+            }
         }
         Ok(())
     }

@@ -4,7 +4,8 @@
 
 use sha2::digest::generic_array::GenericArray;
 use xmss_mt::sha256::{
-    Block, BlockIn, BlockSchedule, Cv, CvIn, Kernel, MAX_BLOCKS, Planner, block_to_bytes, compress_batch,
+    Block, BlockIn, BlockSchedule, Cv, CvIn, Kernel, MAX_BLOCKS, Planner, block_to_bytes,
+    compress_batch,
 };
 
 struct Rng(u64);
@@ -60,12 +61,19 @@ impl Case {
             kinds: kinds.to_vec(),
             scheds: shared.iter().map(BlockSchedule::new).collect(),
             shared,
-            per_job: kinds.iter().map(|_| (0..n).map(|_| rng.block()).collect()).collect(),
+            per_job: kinds
+                .iter()
+                .map(|_| (0..n).map(|_| rng.block()).collect())
+                .collect(),
         }
     }
 
     fn inputs(&self) -> (CvIn<'_>, Vec<BlockIn<'_>>) {
-        let cv = if self.cv_per_job { CvIn::PerJob(&self.cvs) } else { CvIn::Shared(&self.shared_cv) };
+        let cv = if self.cv_per_job {
+            CvIn::PerJob(&self.cvs)
+        } else {
+            CvIn::Shared(&self.shared_cv)
+        };
         let blocks = self
             .kinds
             .iter()
@@ -82,7 +90,11 @@ impl Case {
     fn expected(&self) -> Vec<Cv> {
         (0..self.n)
             .map(|j| {
-                let mut cv = if self.cv_per_job { self.cvs[j] } else { self.shared_cv };
+                let mut cv = if self.cv_per_job {
+                    self.cvs[j]
+                } else {
+                    self.shared_cv
+                };
                 for (i, k) in self.kinds.iter().enumerate() {
                     let b = match k {
                         Kind::Shared | Kind::Scheduled => &self.shared[i],
@@ -229,7 +241,10 @@ fn sha256_large_batches_threaded() {
     // Threading with tiny batches and odd sizes.
     for n in [1, 15, 17, 33, 100] {
         let case = Case::new(&mut rng, n, false, &[Kind::PerJob]);
-        case.check(&Planner::new().threads(8).par_min_jobs(1), "8 threads small");
+        case.check(
+            &Planner::new().threads(8).par_min_jobs(1),
+            "8 threads small",
+        );
     }
 }
 
@@ -252,5 +267,9 @@ fn sha256_free_function_and_zero_blocks() {
 fn sha256_length_mismatch_panics() {
     let blocks = vec![[0u32; 16]; 3];
     let mut out = vec![[0u32; 8]; 4];
-    compress_batch(CvIn::Shared(&xmss_mt::sha256::IV), &[BlockIn::PerJob(&blocks)], &mut out);
+    compress_batch(
+        CvIn::Shared(&xmss_mt::sha256::IV),
+        &[BlockIn::PerJob(&blocks)],
+        &mut out,
+    );
 }

@@ -2,7 +2,10 @@
 //! with liboqs and others; see tests/vectors/README.md).
 
 use serde_json::Value;
-use xmss_mt::hash::{Adrs, HashCtx, Node, Scratch, SecretCtx, hash_message, node_from_bytes, node_to_bytes, wots_digits};
+use xmss_mt::hash::{
+    Adrs, HashCtx, Node, Scratch, SecretCtx, hash_message, node_from_bytes, node_to_bytes,
+    wots_digits,
+};
 use xmss_mt::params::WOTS_LEN;
 use xmss_mt::{MemoryIndexLog, Params, PublicKey, SecretKey, Signer, SignerConfig, tree, verify};
 
@@ -13,7 +16,10 @@ fn load(name: &str) -> Value {
 
 fn hex(v: &Value) -> Vec<u8> {
     let s = v.as_str().unwrap();
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 fn node(v: &Value) -> Node {
@@ -57,7 +63,12 @@ fn primitives() {
         let ctx = HashCtx::new(&node_from_bytes(&m[..32]));
         assert_eq!(&m[32..], &hex(&e["addr"]["bytes"])[..]);
         let mut o = [[0; 8]];
-        SecretCtx::new(&node(&e["key"]), &[0; 8]).wots_sk(&ctx, &[adrs(&e["addr"])], &mut o, &mut s);
+        SecretCtx::new(&node(&e["key"]), &[0; 8]).wots_sk(
+            &ctx,
+            &[adrs(&e["addr"])],
+            &mut o,
+            &mut s,
+        );
         assert_eq!(o[0], node(&e["out"]), "prf_keygen {}", e["note"]);
     }
     for e in p["f"].as_array().unwrap() {
@@ -76,11 +87,22 @@ fn primitives() {
         let ctx = HashCtx::new(&node(&e["pub_seed"]));
         let m = hex(&e["m"]);
         let mut o = [[0; 8]];
-        ctx.rand_hash(&[adrs(&e["addr"])], &[node_from_bytes(&m[..32])], &[node_from_bytes(&m[32..])], &mut o, &mut s);
+        ctx.rand_hash(
+            &[adrs(&e["addr"])],
+            &[node_from_bytes(&m[..32])],
+            &[node_from_bytes(&m[32..])],
+            &mut o,
+            &mut s,
+        );
         assert_eq!(o[0], node(&e["out"]), "h {:?}", adrs(&e["addr"]));
     }
     for e in p["h_msg"].as_array().unwrap() {
-        let out = hash_message(&node(&e["r"]), &node(&e["root"]), e["idx"].as_u64().unwrap(), &hex(&e["m"]));
+        let out = hash_message(
+            &node(&e["r"]),
+            &node(&e["root"]),
+            e["idx"].as_u64().unwrap(),
+            &hex(&e["m"]),
+        );
         assert_eq!(out, node(&e["out"]));
     }
 }
@@ -136,12 +158,24 @@ fn wots() {
         assert_eq!(sk, nodes(&c["sk"]), "sk: {}", c["comment"]);
 
         let mut pk = sk.clone();
-        ctx.chains(&ad, &[0; WOTS_LEN], &[15; WOTS_LEN], &mut pk, &mut s, |_, _, _| {});
+        ctx.chains(
+            &ad,
+            &[0; WOTS_LEN],
+            &[15; WOTS_LEN],
+            &mut pk,
+            &mut s,
+            |_, _, _| {},
+        );
         assert_eq!(pk, nodes(&c["pk"]), "pk: {}", c["comment"]);
 
         let msg = node(&c["msg"]);
         let digits = wots_digits(&msg);
-        let want: Vec<u8> = c["chain_lengths"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u8).collect();
+        let want: Vec<u8> = c["chain_lengths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
         assert_eq!(&digits[..], &want[..]);
         let mut sig = sk.clone();
         ctx.chains(&ad, &[0; WOTS_LEN], &digits, &mut sig, &mut s, |_, _, _| {});
@@ -153,7 +187,12 @@ fn wots() {
         assert_eq!(back, pk);
 
         let rows = ltree_raw(&ctx, adrs(&c["ltree_addr"]), &pk, &mut s);
-        let want_rows: Vec<Vec<Node>> = c["ltree_rows"].as_array().unwrap().iter().map(nodes).collect();
+        let want_rows: Vec<Vec<Node>> = c["ltree_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(nodes)
+            .collect();
         assert_eq!(rows, want_rows, "ltree: {}", c["comment"]);
         assert_eq!(rows.last().unwrap()[0], node(&c["leaf"]));
 
@@ -178,7 +217,11 @@ fn subtree_h10() {
     let (nodes_, _) = tree::full_tree(&ctx, &sctx, 10, 0, 0, None);
     for (k, level) in t["levels"].as_array().unwrap().iter().enumerate() {
         for (i, n) in level.as_array().unwrap().iter().enumerate() {
-            assert_eq!(nodes_.get(k as u32, i as u32), &node(n), "level {k} node {i}");
+            assert_eq!(
+                nodes_.get(k as u32, i as u32),
+                &node(n),
+                "level {k} node {i}"
+            );
         }
     }
     let mut s = Scratch::default();
@@ -191,9 +234,17 @@ fn subtree_h10() {
     }
     for r in v["roots"].as_array().unwrap() {
         let th = r["tree_height"].as_u64().unwrap() as u32;
-        let (layer, tr) = (r["layer"].as_u64().unwrap() as u32, r["tree"].as_u64().unwrap());
+        let (layer, tr) = (
+            r["layer"].as_u64().unwrap() as u32,
+            r["tree"].as_u64().unwrap(),
+        );
         let (n, _) = tree::full_tree(&ctx, &sctx, th, layer, tr, None);
-        assert_eq!(n.root(), &node(&r["root"]), "{} layer {layer} tree {tr}", r["param"]);
+        assert_eq!(
+            n.root(),
+            &node(&r["root"]),
+            "{} layer {layer} tree {tr}",
+            r["param"]
+        );
     }
 }
 
@@ -205,11 +256,19 @@ fn slow(p: &Params) -> bool {
 fn keygen() {
     for k in load("keygen.json")["keys"].as_array().unwrap() {
         let p = params(&k["param"]);
-        assert_eq!(p.sig_bytes() as u64, k["params"]["sig_bytes"].as_u64().unwrap());
+        assert_eq!(
+            p.sig_bytes() as u64,
+            k["params"]["sig_bytes"].as_u64().unwrap()
+        );
         if slow(&p) {
             continue;
         }
-        let sk = SecretKey::from_seeds(p, &arr32(&k["sk_seed"]), &arr32(&k["sk_prf"]), &arr32(&k["pub_seed"]));
+        let sk = SecretKey::from_seeds(
+            p,
+            &arr32(&k["sk_seed"]),
+            &arr32(&k["sk_prf"]),
+            &arr32(&k["pub_seed"]),
+        );
         assert_eq!(sk.public_key().to_bytes().to_vec(), hex(&k["pk"]), "{p}");
         let rt = SecretKey::from_bytes(&sk.to_bytes()).unwrap();
         assert_eq!(rt.public_key(), sk.public_key());
@@ -222,7 +281,12 @@ fn keygen_h20() {
     for k in load("keygen.json")["keys"].as_array().unwrap() {
         let p = params(&k["param"]);
         if slow(&p) {
-            let sk = SecretKey::from_seeds(p, &arr32(&k["sk_seed"]), &arr32(&k["sk_prf"]), &arr32(&k["pub_seed"]));
+            let sk = SecretKey::from_seeds(
+                p,
+                &arr32(&k["sk_seed"]),
+                &arr32(&k["sk_prf"]),
+                &arr32(&k["pub_seed"]),
+            );
             assert_eq!(sk.public_key().to_bytes().to_vec(), hex(&k["pk"]), "{p}");
         }
     }
@@ -277,12 +341,20 @@ fn sign_vectors(files: &[&str], skip_slow: bool) {
         if skip_slow && slow(&p) {
             continue;
         }
-        let sk = SecretKey::from_seeds(p, &arr32(&v["sk_seed"]), &arr32(&v["sk_prf"]), &arr32(&v["pub_seed"]));
+        let sk = SecretKey::from_seeds(
+            p,
+            &arr32(&v["sk_seed"]),
+            &arr32(&v["sk_prf"]),
+            &arr32(&v["pub_seed"]),
+        );
         assert_eq!(sk.public_key().to_bytes().to_vec(), hex(&v["pk"]));
         for (n, e) in v["signatures"].as_array().unwrap().iter().enumerate() {
             let idx = e["idx"].as_u64().unwrap();
             // Alternate cache configurations across vectors.
-            let cfg = SignerConfig { chain_stride: [Some(1), Some(4), None, Some(16)][n % 4], ..Default::default() };
+            let cfg = SignerConfig {
+                chain_stride: [Some(1), Some(4), None, Some(16)][n % 4],
+                ..Default::default()
+            };
             let signer = signer_at(&sk, idx, cfg);
             let sig = signer.sign(&hex(&e["msg"])).unwrap();
             assert_eq!(sig, hex(&e["sig"]), "{f} idx {idx} ({})", e["comment"]);
@@ -298,7 +370,13 @@ fn sign_matches_vectors() {
 #[test]
 #[ignore = "h' = 20 subtrees take seconds each even on 16 cores"]
 fn sign_matches_vectors_h20() {
-    sign_vectors(&["sig_xmssmt_sha2_40_2_256.json", "sig_xmssmt_sha2_60_3_256.json"], false);
+    sign_vectors(
+        &[
+            "sig_xmssmt_sha2_40_2_256.json",
+            "sig_xmssmt_sha2_60_3_256.json",
+        ],
+        false,
+    );
 }
 
 #[test]
@@ -315,7 +393,13 @@ fn negative() {
                 plain
             })
             .unwrap_or(false);
-        assert_eq!(ok, c["valid"].as_bool().unwrap(), "{} {}", c["param"], c["reason"]);
+        assert_eq!(
+            ok,
+            c["valid"].as_bool().unwrap(),
+            "{} {}",
+            c["param"],
+            c["reason"]
+        );
         if ok { accepted += 1 } else { rejected += 1 }
     }
     assert_eq!((rejected, accepted), (51, 3));
@@ -323,14 +407,22 @@ fn negative() {
 
 #[test]
 fn liboqs_kats() {
-    for e in load("liboqs_kats_crosschecked.json")["vectors"].as_array().unwrap() {
+    for e in load("liboqs_kats_crosschecked.json")["vectors"]
+        .as_array()
+        .unwrap()
+    {
         let p = params(&e["param"]);
         let pk = PublicKey::from_bytes(p, &hex(&e["pk"])).unwrap();
         verify(&pk, &hex(&e["msg"]), &hex(&e["sig"])).unwrap();
         if slow(&p) {
             continue;
         }
-        let sk = SecretKey::from_seeds(p, &arr32(&e["sk_seed"]), &arr32(&e["sk_prf"]), &arr32(&e["pub_seed"]));
+        let sk = SecretKey::from_seeds(
+            p,
+            &arr32(&e["sk_seed"]),
+            &arr32(&e["sk_prf"]),
+            &arr32(&e["pub_seed"]),
+        );
         assert_eq!(sk.public_key(), pk);
         let signer = signer_at(&sk, e["idx"].as_u64().unwrap(), SignerConfig::default());
         assert_eq!(signer.sign(&hex(&e["msg"])).unwrap(), hex(&e["sig"]), "{p}");

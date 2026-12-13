@@ -73,7 +73,12 @@ pub fn load_blocks(blocks: &[Block; 16]) -> [V; 16] {
     // u[4k+m] lane L dword q = job (4k+q) word (4L+m).
     let mut u = [splat(0); 16];
     for k in 0..4 {
-        u[4 * k..4 * k + 4].copy_from_slice(&tr4_lanes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]));
+        u[4 * k..4 * k + 4].copy_from_slice(&tr4_lanes([
+            r[4 * k],
+            r[4 * k + 1],
+            r[4 * k + 2],
+            r[4 * k + 3],
+        ]));
     }
     let mut w = [splat(0); 16];
     for m in 0..4 {

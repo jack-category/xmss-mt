@@ -22,7 +22,10 @@ fn load_state(cv: &Cv) -> St {
     let (abcd, efgh) = unsafe { (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(4).cast())) };
     let badc = _mm_shuffle_epi32::<0xB1>(abcd);
     let hgfe = _mm_shuffle_epi32::<0x1B>(efgh);
-    [_mm_alignr_epi8::<8>(badc, hgfe), _mm_blend_epi16::<0xF0>(hgfe, badc)]
+    [
+        _mm_alignr_epi8::<8>(badc, hgfe),
+        _mm_blend_epi16::<0xF0>(hgfe, badc),
+    ]
 }
 
 #[inline]
@@ -51,7 +54,12 @@ fn load_block(b: &Block) -> [__m128i; 4] {
 #[inline]
 #[target_feature(enable = "sha,sse4.1")]
 fn k4<const G: usize>() -> __m128i {
-    _mm_set_epi32(K[4 * G + 3] as i32, K[4 * G + 2] as i32, K[4 * G + 1] as i32, K[4 * G] as i32)
+    _mm_set_epi32(
+        K[4 * G + 3] as i32,
+        K[4 * G + 2] as i32,
+        K[4 * G + 1] as i32,
+        K[4 * G] as i32,
+    )
 }
 
 /// Rounds `4G..4G+4` for every stream; for `G >= 4` first extends the

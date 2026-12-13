@@ -43,16 +43,30 @@ fn detect() -> CpuFeatures {
         && leaf0.ecx == u32::from_le_bytes(*b"cAMD");
     let eax = __cpuid(1).eax;
     let base_family = (eax >> 8) & 0xf;
-    let family = if base_family == 0xf { base_family + ((eax >> 20) & 0xff) } else { base_family };
+    let family = if base_family == 0xf {
+        base_family + ((eax >> 20) & 0xff)
+    } else {
+        base_family
+    };
     let kind = match (amd, family) {
         (true, 0x19) if avx512f => CpuKind::Zen4,
         (true, 0x1a) => CpuKind::Zen5,
         _ => CpuKind::Other,
     };
-    CpuFeatures { sha, avx512f, avx512vl, kind }
+    CpuFeatures {
+        sha,
+        avx512f,
+        avx512vl,
+        kind,
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 fn detect() -> CpuFeatures {
-    CpuFeatures { sha: false, avx512f: false, avx512vl: false, kind: CpuKind::Other }
+    CpuFeatures {
+        sha: false,
+        avx512f: false,
+        avx512vl: false,
+        kind: CpuKind::Other,
+    }
 }

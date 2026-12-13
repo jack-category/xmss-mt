@@ -50,8 +50,12 @@ fn tr8(r: [V; 8]) -> [V; 8] {
 pub fn load_blocks(blocks: &[Block; 8]) -> [V; 16] {
     let p = blocks.as_ptr() as *const u32;
     // SAFETY: offsets 16j and 16j + 8 address 32 in-bounds bytes of blocks[j].
-    let lo = tr8(core::array::from_fn(|j| unsafe { _mm256_loadu_si256(p.add(16 * j).cast()) }));
-    let hi = tr8(core::array::from_fn(|j| unsafe { _mm256_loadu_si256(p.add(16 * j + 8).cast()) }));
+    let lo = tr8(core::array::from_fn(|j| unsafe {
+        _mm256_loadu_si256(p.add(16 * j).cast())
+    }));
+    let hi = tr8(core::array::from_fn(|j| unsafe {
+        _mm256_loadu_si256(p.add(16 * j + 8).cast())
+    }));
     core::array::from_fn(|i| if i < 8 { lo[i] } else { hi[i - 8] })
 }
 
@@ -61,7 +65,9 @@ pub fn load_blocks(blocks: &[Block; 8]) -> [V; 16] {
 pub fn load_cvs(cvs: &[Cv; 8]) -> [V; 8] {
     let p = cvs.as_ptr();
     // SAFETY: each Cv is 32 in-bounds bytes.
-    tr8(core::array::from_fn(|j| unsafe { _mm256_loadu_si256(p.add(j).cast()) }))
+    tr8(core::array::from_fn(|j| unsafe {
+        _mm256_loadu_si256(p.add(j).cast())
+    }))
 }
 
 /// SoA -> AoS for 8 chaining values.

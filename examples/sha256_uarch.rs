@@ -61,7 +61,10 @@ mod probes {
         fn report(&self, name: &str, per_rept: u64, f: &dyn Fn(u64)) {
             let t = ticks_per_iter(f) / self.scale;
             let per = t / (REPS * per_rept) as f64;
-            println!("{name:<58} {per:7.3} cyc/instr   ({:.2} instr/cyc)", 1.0 / per);
+            println!(
+                "{name:<58} {per:7.3} cyc/instr   ({:.2} instr/cyc)",
+                1.0 / per
+            );
         }
         fn report_group(&self, name: &str, groups_per_rept: u64, f: &dyn Fn(u64)) {
             let t = ticks_per_iter(f) / self.scale;
@@ -142,7 +145,11 @@ mod probes {
                  vpaddd ymm5, ymm5, ymm9\nvpaddd ymm6, ymm6, ymm9\nvpaddd ymm7, ymm7, ymm9\nvpaddd ymm8, ymm8, ymm9"
             ),
         );
-        c.report("vpternlogd zmm lat", 1, &probe!("vpternlogd zmm1, zmm2, zmm3, 0x96"));
+        c.report(
+            "vpternlogd zmm lat",
+            1,
+            &probe!("vpternlogd zmm1, zmm2, zmm3, 0x96"),
+        );
         c.report(
             "vpternlogd zmm tp (8 chains)",
             8,
@@ -251,7 +258,11 @@ mod probes {
         );
 
         println!("\n--- SHA-NI ---");
-        c.report("sha256rnds2 lat (dst chain)", 1, &probe!("sha256rnds2 xmm1, xmm2, xmm0"));
+        c.report(
+            "sha256rnds2 lat (dst chain)",
+            1,
+            &probe!("sha256rnds2 xmm1, xmm2, xmm0"),
+        );
         c.report(
             "sha256rnds2 lat (real ABEF/CDGH alternation)",
             2,
@@ -422,7 +433,11 @@ mod probes {
             ),
         );
         c.report("vprord ymm lat", 1, &probe!("vprord ymm1, ymm1, 7"));
-        c.report("vpternlogd ymm lat", 1, &probe!("vpternlogd ymm1, ymm2, ymm3, 0x96"));
+        c.report(
+            "vpternlogd ymm lat",
+            1,
+            &probe!("vpternlogd ymm1, ymm2, ymm3, 0x96"),
+        );
 
         println!("\n--- gather / scatter (alternative to transposes) ---");
         let buf = [0u32; 4096];
@@ -585,7 +600,11 @@ mod probes {
                      vprord zmm5, zmm5, 7\nvpshufb zmm6, zmm6, zmm9\nvprord zmm7, zmm7, 7\nvpshufb zmm8, zmm8, zmm9"),
         );
         c.report("vpshldd zmm lat", 1, &probe!("vpshldd zmm1, zmm1, zmm1, 7"));
-        c.report("vpmultishiftqb zmm lat", 1, &probe!("vpmultishiftqb zmm1, zmm9, zmm1"));
+        c.report(
+            "vpmultishiftqb zmm lat",
+            1,
+            &probe!("vpmultishiftqb zmm1, zmm9, zmm1"),
+        );
 
         println!("\n--- load/store-side transposition helpers (zmm) ---");
         macro_rules! mp {
@@ -593,46 +612,76 @@ mod probes {
                 c.report($name, $n, &mem_probe!($body));
             };
         }
-        mp!("vinserti32x4 zmm, zmm, m128 tp", 4,
+        mp!(
+            "vinserti32x4 zmm, zmm, m128 tp",
+            4,
             "vinserti32x4 zmm1, zmm1, xmmword ptr [rdi], 1\nvinserti32x4 zmm3, zmm3, xmmword ptr [rdi+64], 2\n\
-             vinserti32x4 zmm5, zmm5, xmmword ptr [rdi+128], 3\nvinserti32x4 zmm6, zmm6, xmmword ptr [rdi+192], 1");
-        mp!("vbroadcasti32x4 zmm, m128 tp", 4,
+             vinserti32x4 zmm5, zmm5, xmmword ptr [rdi+128], 3\nvinserti32x4 zmm6, zmm6, xmmword ptr [rdi+192], 1"
+        );
+        mp!(
+            "vbroadcasti32x4 zmm, m128 tp",
+            4,
             "vbroadcasti32x4 zmm1, xmmword ptr [rdi]\nvbroadcasti32x4 zmm3, xmmword ptr [rdi+64]\n\
-             vbroadcasti32x4 zmm5, xmmword ptr [rdi+128]\nvbroadcasti32x4 zmm6, xmmword ptr [rdi+192]");
-        mp!("vpblendmd zmm{{k}} tp", 4,
-            "vpblendmd zmm1{{k1}}, zmm1, zmm9\nvpblendmd zmm3{{k1}}, zmm3, zmm9\nvpblendmd zmm5{{k1}}, zmm5, zmm9\nvpblendmd zmm6{{k1}}, zmm6, zmm9");
-        mp!("vextracti32x4 m128, zmm tp", 4,
+             vbroadcasti32x4 zmm5, xmmword ptr [rdi+128]\nvbroadcasti32x4 zmm6, xmmword ptr [rdi+192]"
+        );
+        mp!(
+            "vpblendmd zmm{{k}} tp",
+            4,
+            "vpblendmd zmm1{{k1}}, zmm1, zmm9\nvpblendmd zmm3{{k1}}, zmm3, zmm9\nvpblendmd zmm5{{k1}}, zmm5, zmm9\nvpblendmd zmm6{{k1}}, zmm6, zmm9"
+        );
+        mp!(
+            "vextracti32x4 m128, zmm tp",
+            4,
             "vextracti32x4 xmmword ptr [rdi], zmm9, 1\nvextracti32x4 xmmword ptr [rdi+64], zmm9, 2\n\
-             vextracti32x4 xmmword ptr [rdi+128], zmm9, 3\nvextracti32x4 xmmword ptr [rdi+192], zmm9, 1");
-        mp!("vmovdqu32 m512, zmm (store) tp", 4,
+             vextracti32x4 xmmword ptr [rdi+128], zmm9, 3\nvextracti32x4 xmmword ptr [rdi+192], zmm9, 1"
+        );
+        mp!(
+            "vmovdqu32 m512, zmm (store) tp",
+            4,
             "vmovdqu32 zmmword ptr [rdi], zmm9\nvmovdqu32 zmmword ptr [rdi+64], zmm9\n\
-             vmovdqu32 zmmword ptr [rdi+128], zmm9\nvmovdqu32 zmmword ptr [rdi+192], zmm9");
-        mp!("vmovdqu32 xmm store tp", 4,
+             vmovdqu32 zmmword ptr [rdi+128], zmm9\nvmovdqu32 zmmword ptr [rdi+192], zmm9"
+        );
+        mp!(
+            "vmovdqu32 xmm store tp",
+            4,
             "vmovdqu32 xmmword ptr [rdi], xmm9\nvmovdqu32 xmmword ptr [rdi+64], xmm9\n\
-             vmovdqu32 xmmword ptr [rdi+128], xmm9\nvmovdqu32 xmmword ptr [rdi+192], xmm9");
+             vmovdqu32 xmmword ptr [rdi+128], xmm9\nvmovdqu32 xmmword ptr [rdi+192], xmm9"
+        );
         macro_rules! mg {
             ($name:literal, $body:literal) => {
                 c.report_group($name, 1, &mem_probe!($body));
             };
         }
-        mg!("mix: 4 vinserti32x4(mem) + 4 vprord zmm",
+        mg!(
+            "mix: 4 vinserti32x4(mem) + 4 vprord zmm",
             "vinserti32x4 zmm1, zmm1, xmmword ptr [rdi], 1\nvprord zmm16, zmm16, 7\nvinserti32x4 zmm3, zmm3, xmmword ptr [rdi+64], 2\nvprord zmm17, zmm17, 7\n\
-             vinserti32x4 zmm5, zmm5, xmmword ptr [rdi+128], 3\nvprord zmm18, zmm18, 7\nvinserti32x4 zmm6, zmm6, xmmword ptr [rdi+192], 1\nvprord zmm19, zmm19, 7");
-        mg!("mix: 4 vbroadcasti32x4 + 4 vprord zmm",
+             vinserti32x4 zmm5, zmm5, xmmword ptr [rdi+128], 3\nvprord zmm18, zmm18, 7\nvinserti32x4 zmm6, zmm6, xmmword ptr [rdi+192], 1\nvprord zmm19, zmm19, 7"
+        );
+        mg!(
+            "mix: 4 vbroadcasti32x4 + 4 vprord zmm",
             "vbroadcasti32x4 zmm1, xmmword ptr [rdi]\nvprord zmm16, zmm16, 7\nvbroadcasti32x4 zmm3, xmmword ptr [rdi+64]\nvprord zmm17, zmm17, 7\n\
-             vbroadcasti32x4 zmm5, xmmword ptr [rdi+128]\nvprord zmm18, zmm18, 7\nvbroadcasti32x4 zmm6, xmmword ptr [rdi+192]\nvprord zmm19, zmm19, 7");
-        mg!("mix: 4 vpblendmd + 4 vprord zmm",
+             vbroadcasti32x4 zmm5, xmmword ptr [rdi+128]\nvprord zmm18, zmm18, 7\nvbroadcasti32x4 zmm6, xmmword ptr [rdi+192]\nvprord zmm19, zmm19, 7"
+        );
+        mg!(
+            "mix: 4 vpblendmd + 4 vprord zmm",
             "vpblendmd zmm1{{k1}}, zmm1, zmm9\nvprord zmm16, zmm16, 7\nvpblendmd zmm3{{k1}}, zmm3, zmm9\nvprord zmm17, zmm17, 7\n\
-             vpblendmd zmm5{{k1}}, zmm5, zmm9\nvprord zmm18, zmm18, 7\nvpblendmd zmm6{{k1}}, zmm6, zmm9\nvprord zmm19, zmm19, 7");
-        mg!("mix: 4 vextracti32x4(mem) + 4 vprord zmm",
+             vpblendmd zmm5{{k1}}, zmm5, zmm9\nvprord zmm18, zmm18, 7\nvpblendmd zmm6{{k1}}, zmm6, zmm9\nvprord zmm19, zmm19, 7"
+        );
+        mg!(
+            "mix: 4 vextracti32x4(mem) + 4 vprord zmm",
             "vextracti32x4 xmmword ptr [rdi], zmm9, 1\nvprord zmm16, zmm16, 7\nvextracti32x4 xmmword ptr [rdi+64], zmm9, 2\nvprord zmm17, zmm17, 7\n\
-             vextracti32x4 xmmword ptr [rdi+128], zmm9, 3\nvprord zmm18, zmm18, 7\nvextracti32x4 xmmword ptr [rdi+192], zmm9, 1\nvprord zmm19, zmm19, 7");
-        mg!("mix: 4 vpunpckldq + 4 vprord zmm",
+             vextracti32x4 xmmword ptr [rdi+128], zmm9, 3\nvprord zmm18, zmm18, 7\nvextracti32x4 xmmword ptr [rdi+192], zmm9, 1\nvprord zmm19, zmm19, 7"
+        );
+        mg!(
+            "mix: 4 vpunpckldq + 4 vprord zmm",
             "vpunpckldq zmm1, zmm1, zmm9\nvprord zmm16, zmm16, 7\nvpunpckldq zmm3, zmm3, zmm9\nvprord zmm17, zmm17, 7\n\
-             vpunpckldq zmm5, zmm5, zmm9\nvprord zmm18, zmm18, 7\nvpunpckldq zmm6, zmm6, zmm9\nvprord zmm19, zmm19, 7");
-        mg!("mix: 4 vshufi32x4 + 4 vprord zmm",
+             vpunpckldq zmm5, zmm5, zmm9\nvprord zmm18, zmm18, 7\nvpunpckldq zmm6, zmm6, zmm9\nvprord zmm19, zmm19, 7"
+        );
+        mg!(
+            "mix: 4 vshufi32x4 + 4 vprord zmm",
             "vshufi32x4 zmm1, zmm1, zmm9, 0x44\nvprord zmm16, zmm16, 7\nvshufi32x4 zmm3, zmm3, zmm9, 0x44\nvprord zmm17, zmm17, 7\n\
-             vshufi32x4 zmm5, zmm5, zmm9, 0x44\nvprord zmm18, zmm18, 7\nvshufi32x4 zmm6, zmm6, zmm9, 0x44\nvprord zmm19, zmm19, 7");
+             vshufi32x4 zmm5, zmm5, zmm9, 0x44\nvprord zmm18, zmm18, 7\nvshufi32x4 zmm6, zmm6, zmm9, 0x44\nvprord zmm19, zmm19, 7"
+        );
         println!("\n--- round chain (asm) ---");
         c.report_group("round chain zmm llvm (cyc/round, 8 rounds per rept)", 8, &probe!("vprord zmm24, zmm20, 6\nvprord zmm25, zmm20, 11\nvprord zmm26, zmm20, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm20\nvpternlogd zmm27, zmm21, zmm22, 0xca\nvpaddd zmm23, zmm23, zmm31\nvpaddd zmm23, zmm23, zmm27\nvpaddd zmm23, zmm23, zmm26\nvpaddd zmm19, zmm19, zmm23\nvprord zmm24, zmm16, 2\nvprord zmm25, zmm16, 13\nvprord zmm28, zmm16, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm16\nvpternlogd zmm29, zmm17, zmm18, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm23, zmm23, zmm29\nvprord zmm24, zmm19, 6\nvprord zmm25, zmm19, 11\nvprord zmm26, zmm19, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm19\nvpternlogd zmm27, zmm20, zmm21, 0xca\nvpaddd zmm22, zmm22, zmm31\nvpaddd zmm22, zmm22, zmm27\nvpaddd zmm22, zmm22, zmm26\nvpaddd zmm18, zmm18, zmm22\nvprord zmm24, zmm23, 2\nvprord zmm25, zmm23, 13\nvprord zmm28, zmm23, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm23\nvpternlogd zmm29, zmm16, zmm17, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm22, zmm22, zmm29\nvprord zmm24, zmm18, 6\nvprord zmm25, zmm18, 11\nvprord zmm26, zmm18, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm18\nvpternlogd zmm27, zmm19, zmm20, 0xca\nvpaddd zmm21, zmm21, zmm31\nvpaddd zmm21, zmm21, zmm27\nvpaddd zmm21, zmm21, zmm26\nvpaddd zmm17, zmm17, zmm21\nvprord zmm24, zmm22, 2\nvprord zmm25, zmm22, 13\nvprord zmm28, zmm22, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm22\nvpternlogd zmm29, zmm23, zmm16, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm21, zmm21, zmm29\nvprord zmm24, zmm17, 6\nvprord zmm25, zmm17, 11\nvprord zmm26, zmm17, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm17\nvpternlogd zmm27, zmm18, zmm19, 0xca\nvpaddd zmm20, zmm20, zmm31\nvpaddd zmm20, zmm20, zmm27\nvpaddd zmm20, zmm20, zmm26\nvpaddd zmm16, zmm16, zmm20\nvprord zmm24, zmm21, 2\nvprord zmm25, zmm21, 13\nvprord zmm28, zmm21, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm21\nvpternlogd zmm29, zmm22, zmm23, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm20, zmm20, zmm29\nvprord zmm24, zmm16, 6\nvprord zmm25, zmm16, 11\nvprord zmm26, zmm16, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm16\nvpternlogd zmm27, zmm17, zmm18, 0xca\nvpaddd zmm19, zmm19, zmm31\nvpaddd zmm19, zmm19, zmm27\nvpaddd zmm19, zmm19, zmm26\nvpaddd zmm23, zmm23, zmm19\nvprord zmm24, zmm20, 2\nvprord zmm25, zmm20, 13\nvprord zmm28, zmm20, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm20\nvpternlogd zmm29, zmm21, zmm22, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm19, zmm19, zmm29\nvprord zmm24, zmm23, 6\nvprord zmm25, zmm23, 11\nvprord zmm26, zmm23, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm23\nvpternlogd zmm27, zmm16, zmm17, 0xca\nvpaddd zmm18, zmm18, zmm31\nvpaddd zmm18, zmm18, zmm27\nvpaddd zmm18, zmm18, zmm26\nvpaddd zmm22, zmm22, zmm18\nvprord zmm24, zmm19, 2\nvprord zmm25, zmm19, 13\nvprord zmm28, zmm19, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm19\nvpternlogd zmm29, zmm20, zmm21, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm18, zmm18, zmm29\nvprord zmm24, zmm22, 6\nvprord zmm25, zmm22, 11\nvprord zmm26, zmm22, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm22\nvpternlogd zmm27, zmm23, zmm16, 0xca\nvpaddd zmm17, zmm17, zmm31\nvpaddd zmm17, zmm17, zmm27\nvpaddd zmm17, zmm17, zmm26\nvpaddd zmm21, zmm21, zmm17\nvprord zmm24, zmm18, 2\nvprord zmm25, zmm18, 13\nvprord zmm28, zmm18, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm18\nvpternlogd zmm29, zmm19, zmm20, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm17, zmm17, zmm29\nvprord zmm24, zmm21, 6\nvprord zmm25, zmm21, 11\nvprord zmm26, zmm21, 25\nvpternlogd zmm26, zmm24, zmm25, 0x96\nvmovdqa64 zmm27, zmm21\nvpternlogd zmm27, zmm22, zmm23, 0xca\nvpaddd zmm16, zmm16, zmm31\nvpaddd zmm16, zmm16, zmm27\nvpaddd zmm16, zmm16, zmm26\nvpaddd zmm20, zmm20, zmm16\nvprord zmm24, zmm17, 2\nvprord zmm25, zmm17, 13\nvprord zmm28, zmm17, 22\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvmovdqa64 zmm29, zmm17\nvpternlogd zmm29, zmm18, zmm19, 0xe8\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm16, zmm16, zmm29"));
         c.report_group("round chain zmm afirst (cyc/round, 8 rounds per rept)", 8, &probe!("vprord zmm24, zmm16, 2\nvprord zmm25, zmm16, 13\nvprord zmm28, zmm16, 22\nvprord zmm29, zmm20, 6\nvprord zmm30, zmm20, 11\nvprord zmm26, zmm20, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm20\nvpternlogd zmm27, zmm21, zmm22, 0xca\nvmovdqa64 zmm29, zmm16\nvpternlogd zmm29, zmm17, zmm18, 0xe8\nvpaddd zmm23, zmm23, zmm31\nvpaddd zmm23, zmm23, zmm27\nvpaddd zmm23, zmm23, zmm26\nvpaddd zmm19, zmm19, zmm23\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm23, zmm23, zmm29\nvprord zmm24, zmm23, 2\nvprord zmm25, zmm23, 13\nvprord zmm28, zmm23, 22\nvprord zmm29, zmm19, 6\nvprord zmm30, zmm19, 11\nvprord zmm26, zmm19, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm19\nvpternlogd zmm27, zmm20, zmm21, 0xca\nvmovdqa64 zmm29, zmm23\nvpternlogd zmm29, zmm16, zmm17, 0xe8\nvpaddd zmm22, zmm22, zmm31\nvpaddd zmm22, zmm22, zmm27\nvpaddd zmm22, zmm22, zmm26\nvpaddd zmm18, zmm18, zmm22\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm22, zmm22, zmm29\nvprord zmm24, zmm22, 2\nvprord zmm25, zmm22, 13\nvprord zmm28, zmm22, 22\nvprord zmm29, zmm18, 6\nvprord zmm30, zmm18, 11\nvprord zmm26, zmm18, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm18\nvpternlogd zmm27, zmm19, zmm20, 0xca\nvmovdqa64 zmm29, zmm22\nvpternlogd zmm29, zmm23, zmm16, 0xe8\nvpaddd zmm21, zmm21, zmm31\nvpaddd zmm21, zmm21, zmm27\nvpaddd zmm21, zmm21, zmm26\nvpaddd zmm17, zmm17, zmm21\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm21, zmm21, zmm29\nvprord zmm24, zmm21, 2\nvprord zmm25, zmm21, 13\nvprord zmm28, zmm21, 22\nvprord zmm29, zmm17, 6\nvprord zmm30, zmm17, 11\nvprord zmm26, zmm17, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm17\nvpternlogd zmm27, zmm18, zmm19, 0xca\nvmovdqa64 zmm29, zmm21\nvpternlogd zmm29, zmm22, zmm23, 0xe8\nvpaddd zmm20, zmm20, zmm31\nvpaddd zmm20, zmm20, zmm27\nvpaddd zmm20, zmm20, zmm26\nvpaddd zmm16, zmm16, zmm20\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm20, zmm20, zmm29\nvprord zmm24, zmm20, 2\nvprord zmm25, zmm20, 13\nvprord zmm28, zmm20, 22\nvprord zmm29, zmm16, 6\nvprord zmm30, zmm16, 11\nvprord zmm26, zmm16, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm16\nvpternlogd zmm27, zmm17, zmm18, 0xca\nvmovdqa64 zmm29, zmm20\nvpternlogd zmm29, zmm21, zmm22, 0xe8\nvpaddd zmm19, zmm19, zmm31\nvpaddd zmm19, zmm19, zmm27\nvpaddd zmm19, zmm19, zmm26\nvpaddd zmm23, zmm23, zmm19\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm19, zmm19, zmm29\nvprord zmm24, zmm19, 2\nvprord zmm25, zmm19, 13\nvprord zmm28, zmm19, 22\nvprord zmm29, zmm23, 6\nvprord zmm30, zmm23, 11\nvprord zmm26, zmm23, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm23\nvpternlogd zmm27, zmm16, zmm17, 0xca\nvmovdqa64 zmm29, zmm19\nvpternlogd zmm29, zmm20, zmm21, 0xe8\nvpaddd zmm18, zmm18, zmm31\nvpaddd zmm18, zmm18, zmm27\nvpaddd zmm18, zmm18, zmm26\nvpaddd zmm22, zmm22, zmm18\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm18, zmm18, zmm29\nvprord zmm24, zmm18, 2\nvprord zmm25, zmm18, 13\nvprord zmm28, zmm18, 22\nvprord zmm29, zmm22, 6\nvprord zmm30, zmm22, 11\nvprord zmm26, zmm22, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm22\nvpternlogd zmm27, zmm23, zmm16, 0xca\nvmovdqa64 zmm29, zmm18\nvpternlogd zmm29, zmm19, zmm20, 0xe8\nvpaddd zmm17, zmm17, zmm31\nvpaddd zmm17, zmm17, zmm27\nvpaddd zmm17, zmm17, zmm26\nvpaddd zmm21, zmm21, zmm17\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm17, zmm17, zmm29\nvprord zmm24, zmm17, 2\nvprord zmm25, zmm17, 13\nvprord zmm28, zmm17, 22\nvprord zmm29, zmm21, 6\nvprord zmm30, zmm21, 11\nvprord zmm26, zmm21, 25\nvpternlogd zmm28, zmm24, zmm25, 0x96\nvpternlogd zmm26, zmm29, zmm30, 0x96\nvmovdqa64 zmm27, zmm21\nvpternlogd zmm27, zmm22, zmm23, 0xca\nvmovdqa64 zmm29, zmm17\nvpternlogd zmm29, zmm18, zmm19, 0xe8\nvpaddd zmm16, zmm16, zmm31\nvpaddd zmm16, zmm16, zmm27\nvpaddd zmm16, zmm16, zmm26\nvpaddd zmm20, zmm20, zmm16\nvpaddd zmm29, zmm29, zmm28\nvpaddd zmm16, zmm16, zmm29"));

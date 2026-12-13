@@ -10,7 +10,8 @@
 
 use std::time::Instant;
 use xmss_mt::sha256::{
-    Block, BlockIn, BlockSchedule, Cv, CvIn, Kernel, Planner, Shape, calibrate, compress, scalar, sha256,
+    Block, BlockIn, BlockSchedule, Cv, CvIn, Kernel, Planner, Shape, calibrate, compress, scalar,
+    sha256,
 };
 
 fn ticks() -> u64 {
@@ -20,14 +21,21 @@ fn ticks() -> u64 {
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 32) as u32
     }
     fn cvs(&mut self, n: usize) -> Vec<Cv> {
-        (0..n).map(|_| core::array::from_fn(|_| self.next())).collect()
+        (0..n)
+            .map(|_| core::array::from_fn(|_| self.next()))
+            .collect()
     }
     fn blocks(&mut self, n: usize) -> Vec<Block> {
-        (0..n).map(|_| core::array::from_fn(|_| self.next())).collect()
+        (0..n)
+            .map(|_| core::array::from_fn(|_| self.next()))
+            .collect()
     }
 }
 
@@ -51,7 +59,9 @@ fn time<F: FnMut()>(mut f: F, target: u64, reps: usize) -> f64 {
 }
 
 fn kernels() {
-    println!("== AoS kernels: linear cost-model fit (ticks per call) and cycles per compression ==");
+    println!(
+        "== AoS kernels: linear cost-model fit (ticks per call) and cycles per compression =="
+    );
     println!(
         "{:<16} {:>5} {:>7} {:>7} {:>8} {:>8} | {:>9} {:>9} {:>9} {:>9}",
         "kernel", "lanes", "base", "cv_pj", "blk_pj", "blk_sh", "PRF", "chain", "shared", "H(3blk)"
@@ -105,15 +115,34 @@ mod soa {
                 let lanes = $m::LANES as f64;
                 let blocks: [Block; $m::LANES] = rng.blocks($m::LANES).try_into().unwrap();
                 let w0 = $m::load_blocks(&blocks);
-                let w2 = [w0, $m::load_blocks(&rng.blocks($m::LANES).try_into().unwrap())];
+                let w2 = [
+                    w0,
+                    $m::load_blocks(&rng.blocks($m::LANES).try_into().unwrap()),
+                ];
                 let mut st1 = $m::splat_cv(&cv);
                 let mut st2 = [st1, $m::splat_cv(&rng.cvs(1)[0])];
                 let t = 2_000_000;
                 let x1 = time(|| $m::compress(&mut st1, core::hint::black_box(&w0)), t, 9) / lanes;
-                let x2 = time(|| $m::compress_n::<2>(&mut st2, core::hint::black_box(&w2)), t, 9) / (2.0 * lanes);
-                let pre = time(|| $m::compress_pre(&mut st1, core::hint::black_box(&w0)), t, 9) / lanes;
-                let sh1 = time(|| $m::compress_shared(&mut st1, core::hint::black_box(&sched)), t, 9) / lanes;
-                let sh2 = time(|| $m::compress_shared_n::<2>(&mut st2, core::hint::black_box(&sched)), t, 9) / (2.0 * lanes);
+                let x2 = time(
+                    || $m::compress_n::<2>(&mut st2, core::hint::black_box(&w2)),
+                    t,
+                    9,
+                ) / (2.0 * lanes);
+                let pre = time(
+                    || $m::compress_pre(&mut st1, core::hint::black_box(&w0)),
+                    t,
+                    9,
+                ) / lanes;
+                let sh1 = time(
+                    || $m::compress_shared(&mut st1, core::hint::black_box(&sched)),
+                    t,
+                    9,
+                ) / lanes;
+                let sh2 = time(
+                    || $m::compress_shared_n::<2>(&mut st2, core::hint::black_box(&sched)),
+                    t,
+                    9,
+                ) / (2.0 * lanes);
                 // Chained (WOTS-like): next block = previous output || padding,
                 // CV = a fixed per-chain midstate.
                 let pad = $m::splat_word(0x8000_0000);
@@ -152,8 +181,16 @@ mod soa {
         let blocks: [Block; 16] = rng.blocks(16).try_into().unwrap();
         let cvs: [Cv; 16] = rng.cvs(16).try_into().unwrap();
         let mut out = [[0u32; 8]; 16];
-        let lb = time(|| _ = core::hint::black_box(zmm16::load_blocks(core::hint::black_box(&blocks))), 200_000, 9);
-        let lc = time(|| _ = core::hint::black_box(zmm16::load_cvs(core::hint::black_box(&cvs))), 200_000, 9);
+        let lb = time(
+            || _ = core::hint::black_box(zmm16::load_blocks(core::hint::black_box(&blocks))),
+            200_000,
+            9,
+        );
+        let lc = time(
+            || _ = core::hint::black_box(zmm16::load_cvs(core::hint::black_box(&cvs))),
+            200_000,
+            9,
+        );
         let s = zmm16::load_cvs(&cvs);
         let sc = time(
             || {
@@ -174,7 +211,18 @@ mod soa {
         println!("== SoA (register-resident) vs AoS, cycles per compression ==");
         println!(
             "{:<5} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>9} {:>9} {:>9} {:>9}",
-            "", "x1", "x2", "x1 preW", "x1 shrd", "x2 shrd", "x1 chain", "x2 chain", "AoS1 PRF", "AoS1 chn", "AoS2 PRF", "AoS2 chn"
+            "",
+            "x1",
+            "x2",
+            "x1 preW",
+            "x1 shrd",
+            "x2 shrd",
+            "x1 chain",
+            "x2 chain",
+            "AoS1 PRF",
+            "AoS1 chn",
+            "AoS2 PRF",
+            "AoS2 chn"
         );
         // SAFETY: features checked above.
         let rows = unsafe {
@@ -185,18 +233,38 @@ mod soa {
             ]
         };
         for (name, r, k1, k2) in rows {
-            let aos = |k: Kernel, cvpj: bool| calibrate::ticks_per_call(k, cvpj, &[true], 9) / k.lanes() as f64;
+            let aos = |k: Kernel, cvpj: bool| {
+                calibrate::ticks_per_call(k, cvpj, &[true], 9) / k.lanes() as f64
+            };
             let (p2, c2) = match k2 {
-                Some(k) => (format!("{:>9.1}", aos(k, false)), format!("{:>9.1}", aos(k, true))),
+                Some(k) => (
+                    format!("{:>9.1}", aos(k, false)),
+                    format!("{:>9.1}", aos(k, true)),
+                ),
                 None => (format!("{:>9}", "-"), format!("{:>9}", "-")),
             };
             println!(
                 "{:<5} {:>7.1} {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} | {:>9.1} {:>9.1} {} {}",
-                name, r[0], r[1], r[2], r[3], r[4], r[5], r[6], aos(k1, false), aos(k1, true), p2, c2
+                name,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                aos(k1, false),
+                aos(k1, true),
+                p2,
+                c2
             );
         }
-        println!("  x2 = two independent states interleaved (compress_n::<2>); chain = output feeds next block.");
-        println!("  Port bound (Zen4): per-job 1624 ops -> 50.75 cyc/lane (zmm, ymm); shared 1096 ops -> 34.25.");
+        println!(
+            "  x2 = two independent states interleaved (compress_n::<2>); chain = output feeds next block."
+        );
+        println!(
+            "  Port bound (Zen4): per-job 1624 ops -> 50.75 cyc/lane (zmm, ymm); shared 1096 ops -> 34.25."
+        );
         // SAFETY: features checked above.
         let t = unsafe { transposes_zmm16() };
         println!(
@@ -211,14 +279,33 @@ fn single() {
     let mut rng = Rng(3);
     let blk = rng.blocks(1)[0];
     let mut cv = rng.cvs(1)[0];
-    let t = time(|| scalar::compress_block(&mut cv, core::hint::black_box(&blk)), 1_000_000, 9);
+    let t = time(
+        || scalar::compress_block(&mut cv, core::hint::black_box(&blk)),
+        1_000_000,
+        9,
+    );
     println!("scalar compress_block        {t:8.1} cyc/block");
-    let t = time(|| compress(&mut cv, core::hint::black_box(&[blk])), 1_000_000, 9);
+    let t = time(
+        || compress(&mut cv, core::hint::black_box(&[blk])),
+        1_000_000,
+        9,
+    );
     println!("compress (best single-stream){t:8.1} cyc/block (dependent chain)");
     let data = vec![0x5au8; 1 << 20];
-    let t = time(|| _ = core::hint::black_box(sha256(core::hint::black_box(&data))), 20_000_000, 5);
-    println!("sha256 one-shot, 1 MiB       {:8.2} cyc/byte", t / data.len() as f64);
-    let t = time(|| _ = core::hint::black_box(sha256(core::hint::black_box(&data[..96]))), 1_000_000, 9);
+    let t = time(
+        || _ = core::hint::black_box(sha256(core::hint::black_box(&data))),
+        20_000_000,
+        5,
+    );
+    println!(
+        "sha256 one-shot, 1 MiB       {:8.2} cyc/byte",
+        t / data.len() as f64
+    );
+    let t = time(
+        || _ = core::hint::black_box(sha256(core::hint::black_box(&data[..96]))),
+        1_000_000,
+        9,
+    );
     println!("sha256 one-shot, 96 B        {t:8.1} cyc/hash\n");
 }
 
@@ -248,7 +335,11 @@ impl Batch {
             1 => p.compress_batch(CvIn::Shared(&self.iv), &[BlockIn::PerJob(&self.b0)], out),
             _ => p.compress_batch(
                 CvIn::Shared(&self.iv),
-                &[BlockIn::PerJob(&self.b0), BlockIn::PerJob(&self.b1), BlockIn::SharedScheduled(&self.shared)],
+                &[
+                    BlockIn::PerJob(&self.b0),
+                    BlockIn::PerJob(&self.b1),
+                    BlockIn::SharedScheduled(&self.shared),
+                ],
                 out,
             ),
         }
@@ -256,18 +347,47 @@ impl Batch {
 }
 
 const SHAPES: [(&str, usize, Shape); 3] = [
-    ("chain", 1, Shape { cv_per_job: true, per_job_blocks: 1, shared_blocks: 0 }),
-    ("PRF", 1, Shape { cv_per_job: false, per_job_blocks: 1, shared_blocks: 0 }),
-    ("H", 3, Shape { cv_per_job: false, per_job_blocks: 2, shared_blocks: 1 }),
+    (
+        "chain",
+        1,
+        Shape {
+            cv_per_job: true,
+            per_job_blocks: 1,
+            shared_blocks: 0,
+        },
+    ),
+    (
+        "PRF",
+        1,
+        Shape {
+            cv_per_job: false,
+            per_job_blocks: 1,
+            shared_blocks: 0,
+        },
+    ),
+    (
+        "H",
+        3,
+        Shape {
+            cv_per_job: false,
+            per_job_blocks: 2,
+            shared_blocks: 1,
+        },
+    ),
 ];
 
 fn planner() {
-    let sizes: Vec<usize> =
-        (1..=17).chain([32, 34, 48, 67, 134, 1000, 100_000, 1_000_000]).collect();
+    let sizes: Vec<usize> = (1..=17)
+        .chain([32, 34, 48, 67, 134, 1000, 100_000, 1_000_000])
+        .collect();
     let st = Planner::new();
-    let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let mt = Planner::new().threads(ncpu);
-    println!("== planner: cycles per compression (single thread; {ncpu}-thread column uses the threaded planner) ==");
+    println!(
+        "== planner: cycles per compression (single thread; {ncpu}-thread column uses the threaded planner) =="
+    );
     println!("cost model: {}", st.cost_model().name);
     println!(
         "{:>8} | {:>8} {:>8} {:>8} | {:>8} {:>8} {:>8} | plan (chain shape)",
@@ -295,7 +415,13 @@ fn planner() {
                 row.push(t / (n * per) as f64);
             }
         }
-        let fmt = |x: f64| if x.is_nan() { format!("{:>8}", "-") } else { format!("{x:>8.1}") };
+        let fmt = |x: f64| {
+            if x.is_nan() {
+                format!("{:>8}", "-")
+            } else {
+                format!("{x:>8.1}")
+            }
+        };
         println!(
             "{n:>8} | {} {} {} | {} {} {} | {}",
             fmt(row[0]),
@@ -310,13 +436,19 @@ fn planner() {
     println!();
     println!("plans for the other shapes:");
     for &n in &[1usize, 3, 5, 12, 17, 34, 67, 134] {
-        println!("  N={n:<4} PRF: {:<40} H: {}", st.plan(SHAPES[1].2, n).to_string(), st.plan(SHAPES[2].2, n));
+        println!(
+            "  N={n:<4} PRF: {:<40} H: {}",
+            st.plan(SHAPES[1].2, n).to_string(),
+            st.plan(SHAPES[2].2, n)
+        );
     }
     println!();
 }
 
 fn threads() {
-    let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     println!("== threading: dispatch overhead (empty tasks), microseconds ==");
     for t in [2usize, 4, 8, 16].into_iter().filter(|&t| t <= ncpu) {
         let reps = 2000;
@@ -329,7 +461,10 @@ fn threads() {
             });
         }
         let scope_us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap();
         pool.install(|| {
             rayon::scope(|s| {
                 for _ in 0..t {
@@ -376,7 +511,10 @@ fn threads() {
     let big = Batch::new(1 << 17);
     let st = Planner::new();
     print!("{:>8} {:>10}", "N", "1 thread");
-    let tcounts: Vec<usize> = [2usize, 4, 8, 16].into_iter().filter(|&t| t <= ncpu).collect();
+    let tcounts: Vec<usize> = [2usize, 4, 8, 16]
+        .into_iter()
+        .filter(|&t| t <= ncpu)
+        .collect();
     for t in &tcounts {
         print!(" {:>10}", format!("{t} threads"));
     }
@@ -429,9 +567,16 @@ fn calibrate_cmd() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .collect();
     let want = |s: &str| {
-        if args.is_empty() { !matches!(s, "threads" | "calibrate") } else { args.iter().any(|a| a == s || a == "all") }
+        if args.is_empty() {
+            !matches!(s, "threads" | "calibrate")
+        } else {
+            args.iter().any(|a| a == s || a == "all")
+        }
     };
     println!("cpu: {:?}\n", xmss_mt::sha256::cpu_features());
     if want("kernels") {

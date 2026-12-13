@@ -44,12 +44,21 @@ pub struct KernelCost {
 
 impl KernelCost {
     pub const fn new(base: f32, cv_per_job: f32, block_per_job: f32, block_shared: f32) -> Self {
-        KernelCost { base, cv_per_job, block_per_job, block_shared }
+        KernelCost {
+            base,
+            cv_per_job,
+            block_per_job,
+            block_shared,
+        }
     }
 
     pub fn eval(&self, shape: Shape) -> f32 {
         self.base
-            + if shape.cv_per_job { self.cv_per_job } else { 0.0 }
+            + if shape.cv_per_job {
+                self.cv_per_job
+            } else {
+                0.0
+            }
             + self.block_per_job * shape.per_job_blocks as f32
             + self.block_shared * shape.shared_blocks as f32
     }
@@ -80,7 +89,10 @@ impl CostModel {
         k[Kernel::Ymm8.index()] = Some(KernelCost::new(18.7, 5.5, 614.9, 530.0));
         k[Kernel::Ymm16.index()] = Some(KernelCost::new(50.9, 7.8, 972.2, 642.6));
         k[Kernel::Xmm4.index()] = Some(KernelCost::new(6.1, 6.1, 601.9, 520.2));
-        CostModel { name: "zen4 (measured)", kernels: k }
+        CostModel {
+            name: "zen4 (measured)",
+            kernels: k,
+        }
     }
 
     /// PLACEHOLDER for Zen5 (no Zen5 hardware was available). Derived from
@@ -120,7 +132,10 @@ impl CostModel {
         for kernel in Kernel::supported() {
             k[kernel.index()] = Some(calibrate::measure_kernel(kernel, 7));
         }
-        CostModel { name: "calibrated", kernels: k }
+        CostModel {
+            name: "calibrated",
+            kernels: k,
+        }
     }
 }
 
@@ -135,16 +150,25 @@ pub struct Shape {
 impl Shape {
     pub fn new(cv_per_job: bool, per_job_blocks: usize, shared_blocks: usize) -> Self {
         assert!(per_job_blocks + shared_blocks <= MAX_BLOCKS);
-        Shape { cv_per_job, per_job_blocks: per_job_blocks as u8, shared_blocks: shared_blocks as u8 }
+        Shape {
+            cv_per_job,
+            per_job_blocks: per_job_blocks as u8,
+            shared_blocks: shared_blocks as u8,
+        }
     }
 
     fn of(jobs: &Jobs<'_>) -> Self {
-        let p = jobs.blocks.iter().filter(|b| matches!(b, BlockSrc::PerJob(_))).count();
+        let p = jobs
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, BlockSrc::PerJob(_)))
+            .count();
         Shape::new(matches!(jobs.cv, CvIn::PerJob(_)), p, jobs.blocks.len() - p)
     }
 
     fn index(self) -> usize {
-        (self.cv_per_job as usize * (MAX_BLOCKS + 1) + self.per_job_blocks as usize) * (MAX_BLOCKS + 1)
+        (self.cv_per_job as usize * (MAX_BLOCKS + 1) + self.per_job_blocks as usize)
+            * (MAX_BLOCKS + 1)
             + self.shared_blocks as usize
     }
 }
@@ -296,11 +320,15 @@ impl Planner {
     }
 
     fn rebuild(&mut self) {
-        let mut kernels: Vec<Kernel> = Kernel::ALL.into_iter().filter(|&k| self.usable(k)).collect();
+        let mut kernels: Vec<Kernel> = Kernel::ALL
+            .into_iter()
+            .filter(|&k| self.usable(k))
+            .collect();
         if kernels.is_empty() {
             // Nothing usable: fall back to scalar so planning never fails.
             kernels.push(Kernel::Scalar);
-            self.model.kernels[Kernel::Scalar.index()].get_or_insert(KernelCost::new(1.0, 0.0, 1.0, 1.0));
+            self.model.kernels[Kernel::Scalar.index()]
+                .get_or_insert(KernelCost::new(1.0, 0.0, 1.0, 1.0));
         }
         assert!(kernels.iter().all(|k| 2 * k.lanes() <= TABLE));
         self.tables = (0..NSHAPES)
@@ -351,7 +379,11 @@ impl Planner {
                 s.calls += 1;
                 s.jobs += jobs;
             }
-            _ => steps.push(PlanStep { kernel: k, calls: 1, jobs }),
+            _ => steps.push(PlanStep {
+                kernel: k,
+                calls: 1,
+                jobs,
+            }),
         };
         let mut cost = 0.0;
         let mut rest = n;
@@ -373,14 +405,19 @@ impl Planner {
     /// Batch compression; see [`super::compress_batch`].
     pub fn compress_batch(&self, cv: CvIn<'_>, blocks: &[BlockIn<'_>], out: &mut [Cv]) {
         let n = out.len();
-        assert!(blocks.len() <= MAX_BLOCKS, "at most {MAX_BLOCKS} blocks per job");
+        assert!(
+            blocks.len() <= MAX_BLOCKS,
+            "at most {MAX_BLOCKS} blocks per job"
+        );
         if let CvIn::PerJob(c) = cv {
             assert_eq!(c.len(), n, "per-job CV count must equal out.len()");
         }
         let mut scheds: [Option<BlockSchedule>; MAX_BLOCKS] = [None, None, None, None];
         for (i, b) in blocks.iter().enumerate() {
             match b {
-                BlockIn::PerJob(s) => assert_eq!(s.len(), n, "per-job block count must equal out.len()"),
+                BlockIn::PerJob(s) => {
+                    assert_eq!(s.len(), n, "per-job block count must equal out.len()")
+                }
                 BlockIn::Shared(b) if n > 0 => scheds[i] = Some(BlockSchedule::new(b)),
                 _ => {}
             }
@@ -406,10 +443,17 @@ impl Planner {
                 BlockIn::PerJob(s) => BlockSrc::PerJob(s),
             };
         }
-        let jobs = Jobs { cv, blocks: &srcs[..blocks.len()] };
+        let jobs = Jobs {
+            cv,
+            blocks: &srcs[..blocks.len()],
+        };
         let table = &self.tables[Shape::of(&jobs).index()];
         if self.threads > 1 && n >= self.par_min_jobs {
-            super::parallel::run(self.threads, &|start, out| run_seq(table, &jobs, start, out), out);
+            super::parallel::run(
+                self.threads,
+                &|start, out| run_seq(table, &jobs, start, out),
+                out,
+            );
         } else {
             run_seq(table, &jobs, 0, out);
         }
@@ -452,13 +496,18 @@ pub mod calibrate {
         #[cfg(not(target_arch = "x86_64"))]
         {
             static START: OnceLock<std::time::Instant> = OnceLock::new();
-            START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+            START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_nanos() as u64
         }
     }
 
     fn fill(seed: &mut u64, words: &mut [u32]) {
         for w in words {
-            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *w = (*seed >> 32) as u32;
         }
     }
@@ -483,10 +532,23 @@ pub mod calibrate {
         let srcs: Vec<BlockSrc<'_>> = per_job
             .iter()
             .enumerate()
-            .map(|(i, &pj)| if pj { BlockSrc::PerJob(&blocks[i]) } else { BlockSrc::Shared(&scheds[i]) })
+            .map(|(i, &pj)| {
+                if pj {
+                    BlockSrc::PerJob(&blocks[i])
+                } else {
+                    BlockSrc::Shared(&scheds[i])
+                }
+            })
             .collect();
         let shared_cv = cvs[0];
-        let jobs = Jobs { cv: if cv_per_job { CvIn::PerJob(&cvs) } else { CvIn::Shared(&shared_cv) }, blocks: &srcs };
+        let jobs = Jobs {
+            cv: if cv_per_job {
+                CvIn::PerJob(&cvs)
+            } else {
+                CvIn::Shared(&shared_cv)
+            },
+            blocks: &srcs,
+        };
         let mut out = vec![[0u32; 8]; n];
         let inner = (20_000 / (lanes * per_job.len().max(1))).max(4);
         let mut best = f64::MAX;
@@ -495,7 +557,14 @@ pub mod calibrate {
             for _ in 0..inner {
                 for c in 0..calls {
                     // SAFETY: kernel support asserted above.
-                    unsafe { run_kernel(kernel, &jobs, c * lanes, &mut out[c * lanes..(c + 1) * lanes]) };
+                    unsafe {
+                        run_kernel(
+                            kernel,
+                            &jobs,
+                            c * lanes,
+                            &mut out[c * lanes..(c + 1) * lanes],
+                        )
+                    };
                 }
                 core::hint::black_box(&mut out);
             }
