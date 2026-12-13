@@ -302,3 +302,58 @@ fn file_index_log() {
     verify(&sk.public_key(), b"after torn write", &sig).unwrap();
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn caching_verifier_matches_verify() {
+    use xmss_mt::Verifier;
+    // h' = 3: 8 signatures per bottom subtree, so the cache is exercised
+    // across many subtree boundaries.
+    let p = Params::custom(12, 4).unwrap();
+    let sk = key(p, 13);
+    let pk = sk.public_key();
+    let v = Verifier::new(pk.clone());
+    let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
+    let ib = p.index_bytes();
+    let upper_off = ib + 32 + p.layer_bytes();
+    let mut prev: Option<(Vec<u8>, Vec<u8>)> = None;
+    for i in 0..200u64 {
+        let m = msg(i);
+        let sig = s.sign(&m).unwrap();
+        s.maintain_all();
+        assert!(v.verify(&m, &sig).is_ok(), "idx {i}");
+        // Second verification of the same subtree hits the cache.
+        assert!(v.verify(&m, &sig).is_ok());
+        // Tampering anywhere must still be rejected, cached or not.
+        for off in [ib + 5, ib + 40, upper_off - 7, upper_off + 3, sig.len() - 1] {
+            let mut bad = sig.clone();
+            bad[off] ^= 0x10;
+            assert!(v.verify(&m, &bad).is_err(), "idx {i} offset {off}");
+            assert!(verify(&pk, &m, &bad).is_err());
+        }
+        assert!(v.verify(b"other message", &sig).is_err());
+        // An older signature (previous subtree) still verifies.
+        if let Some((pm, ps)) = &prev {
+            assert!(v.verify(pm, ps).is_ok());
+        }
+        if i % 8 == 7 {
+            prev = Some((m, sig));
+        }
+    }
+}
+
+#[test]
+fn open_with_floor_recovers_lost_log() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 21);
+    let lost = MemoryIndexLog::new();
+    let s = Signer::open_with_floor(&sk, lost, SignerConfig::default(), 500).unwrap();
+    assert_eq!(s.next_index(), 500);
+    let sig = s.sign(b"m").unwrap();
+    assert_eq!(signature_index(&p, &sig).unwrap(), 500);
+    verify(&sk.public_key(), b"m", &sig).unwrap();
+    // A floor below the recorded high-water mark changes nothing.
+    let log = Arc::new(MemoryIndexLog::new());
+    log.advance(&sk.public_key().key_id(), None, 900).unwrap();
+    let s = Signer::open_with_floor(&sk, log, SignerConfig::default(), 100).unwrap();
+    assert_eq!(s.next_index(), 900);
+}

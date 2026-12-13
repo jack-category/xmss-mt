@@ -48,8 +48,9 @@ use crate::wots::{self, ChainSlot};
 #[derive(Clone, Debug)]
 pub struct SignerConfig {
     /// Stride of the bottom-layer chain cache: 1, 2, 4, 8 or 16, or `None`
-    /// to disable it. Memory is about `2^h' * 67 * (16 / s) * 32` bytes
-    /// (for h' = 10: 35 MiB at s = 1, 8.8 MiB at s = 4, 2.2 MiB at s = 16);
+    /// to disable it. Memory is about `(2^h' + lookahead) * 67 * (16 / s) * 32`
+    /// bytes (h' = 10, default lookahead: 35.6 MiB at s = 1, 8.9 MiB at
+    /// s = 4, 2.2 MiB at s = 16);
     /// signing advances each chain by up to `s - 1` steps.
     pub chain_stride: Option<u8>,
     /// How many bottom-layer leaves of the next tree may be computed ahead
@@ -443,6 +444,28 @@ impl Signer {
     pub fn open(sk: &SecretKey, log: impl IndexLog + 'static, cfg: SignerConfig) -> Result<Self, Error> {
         let key_id = sk.public_key().key_id();
         let start = log.load(&key_id)?.ok_or(Error::UnknownKeyState)?;
+        Self::new(sk, Box::new(log), cfg, start, false)
+    }
+
+    /// Disaster recovery: opens a signer at `max(log record, floor)`,
+    /// creating the record if it is missing. The operator asserts that no
+    /// index `>= floor` has ever been used (e.g. the floor comes from the
+    /// highest index seen in published signatures plus a margin). Use only
+    /// when the log was lost; [`Signer::open`] refuses keys without a record
+    /// precisely so that a restored key cannot silently restart at 0.
+    pub fn open_with_floor(sk: &SecretKey, log: impl IndexLog + 'static, cfg: SignerConfig, floor: u64) -> Result<Self, Error> {
+        let key_id = sk.public_key().key_id();
+        let start = match log.load(&key_id)? {
+            Some(h) if h >= floor => h,
+            Some(h) => {
+                log.advance(&key_id, Some(h), floor)?;
+                floor
+            }
+            None => {
+                log.advance(&key_id, None, floor)?;
+                floor
+            }
+        };
         Self::new(sk, Box::new(log), cfg, start, false)
     }
 

@@ -1,5 +1,9 @@
 # XMSS^MT (RFC 8391, SHA-256, n = 32, w = 16): design
 
+> **Implementation status (2026-12-13):** implemented as described in [XMSS.md](XMSS.md), which
+> also has measured numbers. Traversal is option (c) (subtree caching plus bottom-layer chain
+> cache), the WAL hook is `IndexLog`, and the per-key `Verifier` caches upper layers.
+
 Status: proposal, for review. Scope: keygen, sign and verify for the eight XMSSMT-SHA2_*_256
 parameter sets, a stateful signer with a WAL hook, and batch-SIMD hashing on AMD Zen4/Zen5
 servers. Out of scope: PKCS#8, X.509, other hash functions.

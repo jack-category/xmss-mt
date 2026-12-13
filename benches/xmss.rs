@@ -111,5 +111,19 @@ fn bench(p: Params) {
             lat.push(t.elapsed());
         }
     }
-    println!("verify: p50 {:>8.1} us  p99 {:>8.1} us", us(pct(&mut lat, 0.5)), us(pct(&mut lat, 0.99)));
+    println!("verify (full):     p50 {:>8.1} us  p99 {:>8.1} us", us(pct(&mut lat, 0.5)), us(pct(&mut lat, 0.99)));
+    let v = xmss_mt::Verifier::new(pk.clone());
+    let mut lat = Vec::new();
+    for _ in 0..8 {
+        for (m, s) in &sigs {
+            let t = Instant::now();
+            assert!(v.verify(m, s).is_ok());
+            lat.push(t.elapsed());
+        }
+    }
+    println!(
+        "verify (Verifier, upper layers cached): p50 {:>8.1} us  p99 {:>8.1} us  (first per subtree is full)",
+        us(pct(&mut lat, 0.5)),
+        us(pct(&mut lat, 0.99))
+    );
 }

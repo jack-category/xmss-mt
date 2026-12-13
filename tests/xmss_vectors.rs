@@ -247,9 +247,12 @@ fn verify_all_signatures() {
         let v = load(f);
         let p = params(&v["param"]);
         let pk = PublicKey::from_bytes(p, &hex(&v["pk"])).unwrap();
+        let cached = xmss_mt::Verifier::new(pk.clone());
         for e in v["signatures"].as_array().unwrap() {
             let (msg, sig) = (hex(&e["msg"]), hex(&e["sig"]));
             verify(&pk, &msg, &sig).unwrap_or_else(|err| panic!("{f} idx {}: {err}", e["idx"]));
+            cached.verify(&msg, &sig).unwrap();
+            cached.verify(&msg, &sig).unwrap();
             let mut bad = msg.clone();
             bad.push(0);
             assert!(verify(&pk, &bad, &sig).is_err());
@@ -305,7 +308,12 @@ fn negative() {
     for c in v["cases"].as_array().unwrap() {
         let p = params(&c["param"]);
         let ok = PublicKey::from_bytes(p, &hex(&c["pk"]))
-            .map(|pk| verify(&pk, &hex(&c["msg"]), &hex(&c["sig"])).is_ok())
+            .map(|pk| {
+                let (m, sig) = (hex(&c["msg"]), hex(&c["sig"]));
+                let plain = verify(&pk, &m, &sig).is_ok();
+                assert_eq!(xmss_mt::Verifier::new(pk).verify(&m, &sig).is_ok(), plain);
+                plain
+            })
             .unwrap_or(false);
         assert_eq!(ok, c["valid"].as_bool().unwrap(), "{} {}", c["param"], c["reason"]);
         if ok { accepted += 1 } else { rejected += 1 }

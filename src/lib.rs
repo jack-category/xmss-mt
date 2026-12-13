@@ -24,6 +24,6 @@ pub mod wots;
 
 pub use error::Error;
 pub use index_log::{FileIndexLog, IndexLog, LogError, MemoryIndexLog};
-pub use keys::{KeyId, PublicKey, SecretKey, signature_index, verify};
+pub use keys::{KeyId, PublicKey, SecretKey, Verifier, signature_index, verify};
 pub use params::{Family, Params};
 pub use signer::{MaintenanceHandle, Signer, SignerConfig};

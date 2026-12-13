@@ -1,0 +1,189 @@
+# XMSS^MT implementation guide
+
+This covers the implementation as built: the API, the signer architecture, index safety, measured
+performance, monad-bft integration notes and open items. The design record is in `DESIGN.md`
+and `design-*.md`, the batch hash layer in `BATCH_HASH.md`, and the test vectors in
+`TEST_VECTORS.md`.
+
+## API
+
+```rust
+use xmss_mt::{FileIndexLog, Params, SecretKey, Signer, SignerConfig, Verifier, verify};
+
+// Key generation (SP 800-208 WOTS+ derivation; seeds from the OS RNG).
+let sk = SecretKey::generate(Params::XMSSMT_SHA2_60_6_256)?;
+let pk = sk.public_key();                 // pk.to_bytes(): OID || root || PUB_SEED (68 bytes)
+let sk_bytes = sk.to_bytes();             // our own format: seeds + root, no index
+
+// First use of a key: create its index record.
+let signer = Signer::create(&sk, FileIndexLog::open("/var/lib/node/xmss.idx")?, SignerConfig::default())?;
+// Every later start: resume at the durable high-water mark.
+let signer = Signer::open(&sk, FileIndexLog::open("/var/lib/node/xmss.idx")?, SignerConfig::default())?;
+let _maintenance = signer.spawn_maintenance();     // background thread; stops when dropped
+
+let sig = signer.sign(b"consensus message")?;      // 14,824 bytes for 60/6
+verify(&pk, b"consensus message", &sig)?;          // plain RFC 8391 verification
+
+// Verifier side: one Verifier per validator key.
+let v = Verifier::new(pk);
+v.verify(b"consensus message", &sig)?;
+```
+
+`Signer` is `Send + Sync`; share one instance per key (`Arc<Signer>`). There must be exactly one
+signer per key: `FileIndexLog` enforces this per file with `flock`, and the compare-and-set in
+`IndexLog::advance` catches a second writer.
+
+Supported parameter sets are the SP 800-208 SHA-256 n = 32 sets: XMSS-SHA2_{10,16,20}_256 and
+XMSSMT-SHA2_{20/2, 20/4, 40/2, 40/4, 40/8, 60/3, 60/6, 60/12}_256. `Params::custom(h, d)` makes
+non-standard sets (OID 0) for tests.
+
+## Signer architecture
+
+For every layer the signer holds:
+
+- all nodes of the **current subtree**, so auth paths are lookups;
+- the **next subtree**, built in the background in 16-leaf chunks (1072 chains, exactly 67
+  sixteen-lane batches). Chunks are computed without the lock and committed under it;
+- for layers ≥ 1, the WOTS+ signature of the current root below. It is computed once, when the
+  lower next tree completes, so it is ready before the rollover.
+
+The serialized bytes of signature layers 1..d are rebuilt once per bottom-tree rollover. Signing
+copies them with a memcpy.
+
+**Bottom-layer chain cache.** While a bottom-layer leaf is computed (as part of the next tree),
+the signer keeps the WOTS+ chain values at positions 0, s, 2s, … Signing then advances each chain
+by at most s − 1 steps. A leaf's entry is moved out when its index is signed and wiped by the
+maintenance thread. At most 2^h' + `lookahead` leaves are cached.
+
+**Signing path.** `sign` locks briefly: it takes the next index, makes sure the current trees cover
+it (rolling over, or finishing the tree synchronously if maintenance fell behind), and picks up an
+`Arc` to the bottom tree, the chain-cache entry and the upper bytes. It then computes, without the
+lock: r = PRF(SK_PRF, idx), H_msg, the remaining chain steps, the layer-0 bytes, and the memcpy.
+
+**Background work.** Each signature leaves about one leaf of work for later (~4.6 K
+compressions). `spawn_maintenance` starts a thread for it, and it can be called more than once for
+more threads (jobs are distinct chunks). Alternatively, call `maintain()` from your own scheduler.
+Maintenance also wipes consumed cache entries and extends the index reservation before it runs out.
+
+**Restart.** Nothing but the index high-water mark is persisted. `Signer::open` rebuilds the
+current subtree of every layer (the d trees) and the upper-layer root signatures; the next trees
+fill in through maintenance. For 60/6 this takes ~60 ms on 8 threads.
+
+## Index safety (the WAL hook)
+
+```rust
+pub trait IndexLog: Send + Sync {
+    fn load(&self, key: &KeyId) -> Result<Option<u64>, LogError>;
+    /// Durable before returning; Conflict if the stored value != prev.
+    fn advance(&self, key: &KeyId, prev: Option<u64>, new: u64) -> Result<(), LogError>;
+}
+```
+
+- **Durable before release.** Indices are handed out in order, and only below the durable
+  high-water mark. A crash loses at most the unused rest of the reservation; those indices are
+  never reissued.
+- **Reservations.** Indices are reserved `reserve_chunk` at a time (default 4096). Maintenance
+  extends the reservation when fewer than `reserve_low_water` remain, so the signing thread
+  normally never waits for fsync. When the reservation is used up, `sign` either blocks on the log
+  (`block_on_reservation = true`, the default) or returns `ReservationUnavailable`.
+- **Conflicts.** A `Conflict` (another writer, or a rolled-back log) poisons the signer
+  permanently.
+- **Unknown keys.** `Signer::open` fails with `UnknownKeyState` if the log has no record, so a
+  restored or copied key cannot silently restart at index 0. `Signer::open_with_floor` is the
+  explicit disaster-recovery override.
+- **Implementations:**
+  - `FileIndexLog` is durable: one file per key, two checksummed 64-byte slots written
+    alternately with `pwrite` and `fdatasync`, with the file and its directory fsynced on creation,
+    and `flock` held for the handle's lifetime. A torn write can only damage the slot being
+    written.
+  - `MemoryIndexLog` is for tests only.
+  - `FnIndexLog` wraps two closures for an application-provided store.
+
+### monad-bft integration notes
+
+From a read-only survey of `../monad-bft`; nothing there was modified.
+
+- **monad-bft has no durable WAL to reuse.** `monad-wal` is a debug trace: the node opens it with
+  `sync = false`, drops entries when it lags, deletes old chunks at startup, and never replays it.
+  Consensus safety state (`highest_vote` etc.) is also never fsynced, and router sends run before
+  ledger/config writes. **Use `FileIndexLog`** on a local disk outside any snapshot/restore scope
+  (or an `IndexLog` over another store with the same contract).
+- **The signing trait.** `CertificateSignature::sign(msg, &keypair) -> Self` is static, takes
+  `&`, and cannot fail. A stateful key needs a fallible signing path, or a policy for
+  `Exhausted` / `Poisoned` / `ReservationUnavailable`. `Signer` is internally synchronized, so `&`
+  works.
+- **Duplicate key copies.** The node builds the same secp key twice, once for consensus and once
+  for the router. An XMSS key must exist once per process: share one `Arc<Signer>`.
+- **Index state must live outside the keystore.** The keystore derives post-quantum seeds
+  deterministically from `pq_root`, so restoring the keystore recreates the same key. The
+  `UnknownKeyState` check is the protection here.
+- **Threading fits.** Signing is synchronous on the consensus thread. Background work fits the
+  codebase's pattern of dedicated `std::thread`s. Keygen and rebuild use the global rayon pool,
+  which the node already sizes to 8 threads.
+- **Signature size.** Raptorcast hard-codes `SIGNATURE_SIZE = 65`.
+
+## Measured performance
+
+Ryzen 9 7950X (Zen4), 4.5 GHz pinned; signing and verification single-threaded; keygen and open
+on 8 threads (rayon). Numbers come from `cargo bench --bench xmss`. Sign latency is the
+critical path, with maintenance run between signatures.
+
+**XMSSMT-SHA2_60/6_256** (signature 14,824 bytes):
+
+| chain cache | memory (bottom layer) | sign p50 | sign p99 | maintenance per signature |
+|---|---|---|---|---|
+| none | – | 34.8 µs | 40.1 µs | 73 µs |
+| s = 16 | ~2.2 MiB | 34.0 µs | 39.5 µs | 78 µs |
+| s = 4 (default) | ~8.9 MiB | 8.6 µs | 11.0 µs | 80 µs |
+| s = 2 | ~17.8 MiB | 4.4 µs | 5.6 µs | 83 µs |
+| s = 1 | ~35.6 MiB | **1.5 µs** | **2.0 µs** | 87 µs |
+
+- **Other memory:** about 0.7 MiB of tree caches (6 current and 5 next subtrees of 64 KiB each).
+- **Signing max:** about 10 µs, once per 1024 signatures, at the bottom-tree rollover.
+- **Key generation:** 11 ms (top tree only). `Signer::open` (rebuild): ~60 ms.
+- **Verification:** 244 µs full; **41 µs** with `Verifier` once the subtree's upper layers are
+  cached.
+- **Sustained signing rate:** limited by maintenance, at ~11–13 K signatures/s per maintenance
+  thread.
+
+**XMSSMT-SHA2_60/12_256** (27,688 bytes): sign p50 is 3.1 µs at s = 1 and 9.8 µs at s = 4.
+Maintenance is ~70 µs per signature, open takes 15 ms, verification is 469 µs full and 41 µs
+cached.
+
+The h' = 20 sets (40/2, 60/3) work, but the chain cache is disabled for them because it would need
+gigabytes. Keygen and open take seconds on 16 cores.
+
+## Testing
+
+- `cargo test --release` runs:
+  - every vector in `tests/vectors` reproduced byte-for-byte, signing and verification, for h' ≤ 10;
+  - the 51 negative cases;
+  - the liboqs KATs;
+  - exhaustive signing of tiny custom keys, including index 2^h − 1, which xmss-reference and
+    liboqs mishandle, under every cache and maintenance mode, each signature compared with a
+    freshly rebuilt signer;
+  - 2,100 sequential 20/4 signatures across rollovers, matching the reference vectors;
+  - restart, reservation, conflict, concurrency, file-log torn-write recovery, and the caching
+    verifier.
+- `cargo test --release -- --ignored` adds the h' = 20 keygen and signing vectors (minutes).
+
+## Open items
+
+- **Fault hardening.** Upper-layer root signatures are recomputed at every restart. A fault
+  during that recomputation would make one OTS key sign two different roots. DESIGN.md §5.6
+  proposes persisting them (MAC'd) and comparing on restart. Not implemented.
+- **Zen5.** The batch planner uses a placeholder Zen5 cost model. Run
+  `cargo bench --bench sha256 -- calibrate` on Zen5 hardware.
+- **Maintenance efficiency.** It runs at ~75–87 µs per leaf against a ~58 µs ideal at 57
+  cycles/compression. Candidates: a fused WOTS chain kernel (SHA-NI x3 state resident across the
+  15 steps), partially constant message schedules, and fewer allocations.
+- **Rollover spike.** The ~10 µs once per 1024 signatures could move to maintenance by
+  precomputing the next upper-layer bytes.
+- **Batch verification** across signatures, for more SHA-NI lanes in the ragged chain tails.
+- **h' = 20 chain cache.** A sliding window of upcoming bottom leaves, recomputed in the
+  background at ~2× the maintenance cost.
+- **Secret hygiene.** Seeds, midstates, chain-cache entries and hash scratch are wiped on drop.
+  Stack and register residue in the SIMD kernels is best effort. `mlock` / `MADV_DONTDUMP` for the
+  chain cache is not done yet.
+- **Concurrency.** Index allocation and cache pickup share one short critical section. That is
+  fine at consensus rates, but not lock-free.

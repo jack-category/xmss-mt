@@ -183,6 +183,15 @@ pub fn signature_index(params: &Params, sig: &[u8]) -> Result<u64, Error> {
 
 /// Verifies `sig` over `msg` (RFC 8391 Algorithms 14 and 17).
 pub fn verify(pk: &PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    let ctx = HashCtx::new(&pk.pub_seed);
+    let (idx, root0) = bottom_root(pk, &ctx, msg, sig)?;
+    let node = upper_root(pk, &ctx, idx, root0, sig);
+    if node == pk.root { Ok(()) } else { Err(Error::InvalidSignature) }
+}
+
+/// Checks the index and computes the root of the bottom-layer subtree from
+/// the message and the signature's first layer.
+fn bottom_root(pk: &PublicKey, ctx: &HashCtx, msg: &[u8], sig: &[u8]) -> Result<(u64, Node), Error> {
     let p = &pk.params;
     let idx = signature_index(p, sig)?;
     if p.h < 64 && idx >= p.max_signatures() {
@@ -190,22 +199,98 @@ pub fn verify(pk: &PublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     }
     let ib = p.index_bytes();
     let r = node_from_bytes(&sig[ib..]);
-    let ctx = HashCtx::new(&pk.pub_seed);
+    let digest = hash_message(&r, &pk.root, idx, msg);
+    Ok((idx, layer_root(p, ctx, idx, 0, &digest, &sig[ib + N..])))
+}
+
+/// Root of the subtree at `layer` from the node it signs and that layer's
+/// signature bytes.
+fn layer_root(p: &Params, ctx: &HashCtx, idx: u64, layer: u32, msg: &Node, bytes: &[u8]) -> Node {
     let mut s = Scratch::default();
-    let mut node = hash_message(&r, &pk.root, idx, msg);
-    let th = p.tree_height() as usize;
-    let mut off = ib + N;
-    let mut nodes = Vec::with_capacity(WOTS_LEN + th);
-    for layer in 0..p.d {
-        let tree = p.tree_index(idx, layer);
-        let leaf = p.leaf_index(idx, layer);
-        nodes.clear();
-        nodes.extend(sig[off..off + p.layer_bytes()].as_chunks::<N>().0.iter().map(|c| node_from_bytes(c)));
+    let tree = p.tree_index(idx, layer);
+    let leaf = p.leaf_index(idx, layer);
+    let nodes: Vec<Node> = bytes[..p.layer_bytes()].as_chunks::<N>().0.iter().map(|c| node_from_bytes(c)).collect();
+    let (wsig, auth) = nodes.split_at(WOTS_LEN);
+    let mut pk_ots = wots::pk_from_sig(ctx, layer, tree, leaf, wsig, msg, &mut s);
+    let leaf_node = tree::ltrees(ctx, layer, tree, leaf, 1, &mut pk_ots, &mut s)[0];
+    root_from_auth(ctx, layer, tree, leaf, &leaf_node, auth, &mut s)
+}
+
+/// The top root implied by layers `1..d` given the bottom root.
+fn upper_root(pk: &PublicKey, ctx: &HashCtx, idx: u64, root0: Node, sig: &[u8]) -> Node {
+    let p = &pk.params;
+    let mut node = root0;
+    let mut off = p.index_bytes() + N + p.layer_bytes();
+    for layer in 1..p.d {
+        node = layer_root(p, ctx, idx, layer, &node, &sig[off..]);
         off += p.layer_bytes();
-        let (wsig, auth) = nodes.split_at(WOTS_LEN);
-        let mut pk_ots = wots::pk_from_sig(&ctx, layer, tree, leaf, wsig, &node, &mut s);
-        let leaf_node = tree::ltrees(&ctx, layer, tree, leaf, 1, &mut pk_ots, &mut s)[0];
-        node = root_from_auth(&ctx, layer, tree, leaf, &leaf_node, auth, &mut s);
     }
-    if node == pk.root { Ok(()) } else { Err(Error::InvalidSignature) }
+    node
+}
+
+/// A verifier for one public key that remembers the upper layers of
+/// recently verified signatures.
+///
+/// All signatures of one bottom-layer subtree (2^h' consecutive indices)
+/// carry identical bytes for layers `1..d`. After one such signature has
+/// been fully verified, later ones whose recomputed bottom root and upper
+/// bytes match exactly are accepted after checking only the bottom layer:
+/// full verification would recompute the same values, so the result is
+/// identical to [`verify`] (no extra malleability) at about `1/d` of the
+/// cost. Keeps the two most recent subtrees, so messages arriving out of
+/// order around a subtree boundary stay fast.
+pub struct Verifier {
+    pk: PublicKey,
+    ctx: HashCtx,
+    cache: std::sync::RwLock<[Option<std::sync::Arc<Verified>>; 2]>,
+}
+
+struct Verified {
+    tree0: u64,
+    root0: Node,
+    upper: Vec<u8>,
+}
+
+impl Verifier {
+    pub fn new(pk: PublicKey) -> Self {
+        let ctx = HashCtx::new(&pk.pub_seed);
+        Verifier { pk, ctx, cache: std::sync::RwLock::new([None, None]) }
+    }
+
+    pub fn public_key(&self) -> &PublicKey {
+        &self.pk
+    }
+
+    /// Verifies `sig` over `msg`; same result as [`verify`].
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        let p = &self.pk.params;
+        let (idx, root0) = bottom_root(&self.pk, &self.ctx, msg, sig)?;
+        if p.d == 1 {
+            return if root0 == self.pk.root { Ok(()) } else { Err(Error::InvalidSignature) };
+        }
+        let tree0 = p.tree_index(idx, 0);
+        let upper = &sig[p.index_bytes() + N + p.layer_bytes()..];
+        let hit = self
+            .cache
+            .read()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|v| v.tree0 == tree0 && v.root0 == root0 && v.upper == upper);
+        if hit {
+            return Ok(());
+        }
+        if upper_root(&self.pk, &self.ctx, idx, root0, sig) != self.pk.root {
+            return Err(Error::InvalidSignature);
+        }
+        let v = std::sync::Arc::new(Verified { tree0, root0, upper: upper.to_vec() });
+        let mut c = self.cache.write().unwrap();
+        // Keep the newest two subtrees.
+        let slot = match c.iter().position(|e| e.as_ref().is_none_or(|e| e.tree0 == tree0)) {
+            Some(i) => i,
+            None => (0..2).min_by_key(|&i| c[i].as_ref().map_or(0, |e| e.tree0)).unwrap(),
+        };
+        c[slot] = Some(v);
+        Ok(())
+    }
 }
