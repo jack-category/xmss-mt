@@ -314,7 +314,8 @@ fn tmp_path(name: &str) -> std::path::PathBuf {
 #[test]
 fn file_index_log() {
     let path = tmp_path("file");
-    let p = Params::custom(10, 2).unwrap();
+    // 2^12 / 256 = 16: the reservation chunk below is not clamped.
+    let p = Params::custom(12, 2).unwrap();
     let sk = key(p, 4);
     let id = sk.public_key().key_id();
     let cfg = SignerConfig {
@@ -322,9 +323,15 @@ fn file_index_log() {
         reserve_low_water: 4,
         ..Default::default()
     };
+    // `open` never creates a file, `create` never opens an existing one.
+    assert!(matches!(
+        FileIndexLog::open(&path),
+        Err(LogError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+    ));
     {
-        let log = FileIndexLog::open(&path).unwrap();
+        let log = FileIndexLog::create(&path).unwrap();
         assert!(matches!(FileIndexLog::open(&path), Err(LogError::Locked)));
+        assert!(matches!(FileIndexLog::create(&path), Err(LogError::Io(_))));
         let s = Signer::create(&sk, log, cfg.clone()).unwrap();
         for i in 0..40 {
             s.sign(&msg(i)).unwrap();
@@ -345,7 +352,7 @@ fn file_index_log() {
     let mut bytes = std::fs::read(&path).unwrap();
     let newer = {
         let seq = |o: usize| u64::from_le_bytes(bytes[o + 40..o + 48].try_into().unwrap());
-        if seq(0) > seq(64) { 0 } else { 64 }
+        if seq(0) > seq(4096) { 0 } else { 4096 }
     };
     bytes[newer + 50] ^= 1;
     std::fs::write(&path, &bytes).unwrap();
@@ -356,7 +363,190 @@ fn file_index_log() {
     assert_eq!(s.next_index(), older);
     let sig = s.sign(b"after torn write").unwrap();
     verify(&sk.public_key(), b"after torn write", &sig).unwrap();
+    // Keep signing past several more log writes: they must go to the
+    // damaged slot, never over the only intact one.
+    for i in 0..40 {
+        s.sign(&msg(100 + i)).unwrap();
+    }
+    let want = s.reserved_until();
+    drop(s);
+    assert_eq!(
+        FileIndexLog::open(&path).unwrap().load(&id).unwrap(),
+        Some(want)
+    );
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// `flock` locks the inode, not the path: a log replaced by rename (say,
+/// an old backup moved into place) or overwritten in place must stop the
+/// signer at its next log write instead of letting a second signer reuse
+/// indices.
+#[test]
+fn file_index_log_detects_replacement() {
+    let p = Params::custom(12, 2).unwrap();
+    let sk = key(p, 6);
+    let cfg = SignerConfig {
+        chain_stride: None,
+        reserve_chunk: 4,
+        reserve_low_water: 0,
+        ..Default::default()
+    };
+    // Replaced by rename.
+    let path = tmp_path("replace");
+    let backup = path.with_extension("bak");
+    let s = Signer::create(&sk, FileIndexLog::create(&path).unwrap(), cfg.clone()).unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+    for i in 0..4 {
+        s.sign(&msg(i)).unwrap();
+    }
+    std::fs::rename(&backup, &path).unwrap();
+    assert!(matches!(s.sign(b"x"), Err(Error::Log(LogError::Replaced))));
+    assert!(matches!(s.sign(b"y"), Err(Error::Poisoned)));
+    drop(s);
+
+    // Unlinked.
+    std::fs::remove_file(&path).unwrap();
+    let s = Signer::create(&sk, FileIndexLog::create(&path).unwrap(), cfg.clone()).unwrap();
+    for i in 0..4 {
+        s.sign(&msg(i)).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(s.sign(b"x"), Err(Error::Log(LogError::Replaced))));
+    drop(s);
+
+    // Overwritten in place with an older copy (same inode).
+    let s = Signer::create(&sk, FileIndexLog::create(&path).unwrap(), cfg).unwrap();
+    let old = std::fs::read(&path).unwrap();
+    for i in 0..8 {
+        s.sign(&msg(i)).unwrap();
+    }
+    std::fs::write(&path, &old).unwrap();
+    assert!(matches!(
+        s.sign(b"x"),
+        Err(Error::Log(LogError::Conflict { current: Some(4) }))
+    ));
+    assert!(matches!(s.sign(b"y"), Err(Error::Poisoned)));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A failing log must not make `maintain_all` hang or the maintenance
+/// thread spin on the log; signing recovers once the log does.
+#[test]
+fn log_failure_backs_off() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use xmss_mt::FnIndexLog;
+
+    let p = Params::custom(20, 4).unwrap();
+    let sk = key(p, 8);
+    let mem = Arc::new(MemoryIndexLog::new());
+    let fail = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU64::new(0));
+    let log = {
+        let (m1, m2, fail, calls) = (mem.clone(), mem.clone(), fail.clone(), calls.clone());
+        FnIndexLog {
+            load: move |k: &xmss_mt::KeyId| m1.load(k),
+            advance: move |k: &xmss_mt::KeyId, prev, new| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if fail.load(Ordering::Relaxed) {
+                    Err(LogError::Io(std::io::Error::other("disk on fire")))
+                } else {
+                    m2.advance(k, prev, new)
+                }
+            },
+        }
+    };
+    let cfg = SignerConfig {
+        reserve_chunk: 64,
+        reserve_low_water: 32,
+        block_on_reservation: false,
+        ..Default::default()
+    };
+    let s = Arc::new(Signer::create(&sk, log, cfg).unwrap());
+    s.maintain_all();
+    fail.store(true, Ordering::Relaxed);
+    for i in 0..40 {
+        s.sign(&msg(i)).unwrap();
+    }
+    // Below the low-water mark with a failing log: maintain_all returns.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = s.clone();
+    std::thread::spawn(move || {
+        s2.maintain_all();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("maintain_all hung on a failing log");
+    // A maintenance thread kicked by every signature retries with backoff.
+    let before = calls.load(Ordering::Relaxed);
+    let m = s.spawn_maintenance();
+    let t0 = Instant::now();
+    let mut refused = 0;
+    while t0.elapsed() < Duration::from_millis(300) {
+        match s.sign(b"m") {
+            Ok(_) => {}
+            Err(Error::ReservationUnavailable) => refused += 1,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let retries = calls.load(Ordering::Relaxed) - before;
+    assert!(refused > 0);
+    assert!(retries <= 10, "{retries} log retries in 300 ms");
+    // The log recovers: the reservation extends within the backoff cap.
+    fail.store(false, Ordering::Relaxed);
+    let t0 = Instant::now();
+    while s.sign(b"m").is_err() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "no recovery");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(m);
+    assert_eq!(
+        mem.load(&sk.public_key().key_id()).unwrap(),
+        Some(s.reserved_until())
+    );
+}
+
+#[test]
+fn reservation_clamped_for_small_keys() {
+    // 2^10 signatures: at most 4 indices per log write, so a restart loses
+    // at most 1/256 of the key instead of exhausting it.
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 12);
+    let log = Arc::new(MemoryIndexLog::new());
+    let s = Signer::create(&sk, log.clone(), SignerConfig::default()).unwrap();
+    assert_eq!(s.reserved_until(), 4);
+    for i in 0..10 {
+        s.sign(&msg(i)).unwrap();
+        s.maintain_all();
+    }
+    assert!(s.reserved_until() <= 16);
+    drop(s);
+    let s = Signer::open(&sk, log, SignerConfig::default()).unwrap();
+    assert!(s.next_index() <= 16);
+}
+
+#[test]
+fn forked_child_cannot_sign() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 14);
+    let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
+    let mut sig = vec![0u8; p.sig_bytes()];
+    s.sign_into(b"before", &mut sig).unwrap();
+    // SAFETY: the child only signs (which must fail) and exits.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let reserved = s.reserved_until();
+        let ok = matches!(s.sign_into(b"child", &mut sig), Err(Error::Poisoned));
+        // Maintenance in the child must not touch the parent's log.
+        while s.maintain() {}
+        let ok = ok && s.reserved_until() == reserved;
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    s.sign_into(b"parent", &mut sig).unwrap();
 }
 
 #[test]
@@ -412,6 +602,13 @@ fn open_with_floor_recovers_lost_log() {
     log.advance(&sk.public_key().key_id(), None, 900).unwrap();
     let s = Signer::open_with_floor(&sk, log, SignerConfig::default(), 100).unwrap();
     assert_eq!(s.next_index(), 900);
+    // A floor past the end of the key is refused before anything is written.
+    let log = Arc::new(MemoryIndexLog::new());
+    assert!(matches!(
+        Signer::open_with_floor(&sk, log.clone(), SignerConfig::default(), 1024),
+        Err(Error::Exhausted)
+    ));
+    assert_eq!(log.load(&sk.public_key().key_id()).unwrap(), None);
 }
 
 #[test]

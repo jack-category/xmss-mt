@@ -263,6 +263,7 @@ name = "xmss-mt"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "libc",
  "rayon",
  "serde_json",
  "sha2",

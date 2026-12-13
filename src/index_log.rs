@@ -14,7 +14,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,6 +34,9 @@ pub enum LogError {
     Corrupt(&'static str),
     /// The log is locked by another process or handle.
     Locked,
+    /// The log file was replaced, renamed or unlinked while open (another
+    /// writer may exist). Fatal for the signer.
+    Replaced,
     Io(std::io::Error),
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -47,6 +50,7 @@ impl std::fmt::Display for LogError {
             LogError::WrongKey => f.write_str("log belongs to a different key"),
             LogError::Corrupt(m) => write!(f, "corrupt log: {m}"),
             LogError::Locked => f.write_str("log is locked by another user"),
+            LogError::Replaced => f.write_str("log file was replaced while open"),
             LogError::Io(e) => write!(f, "{e}"),
             LogError::Other(e) => write!(f, "{e}"),
         }
@@ -67,6 +71,10 @@ impl From<std::io::Error> for LogError {
 /// before returning `Ok`, must reject an `advance` whose `prev` does not
 /// match the stored value with [`LogError::Conflict`], and must never go
 /// backwards. A signer calls `advance` from one thread at a time.
+///
+/// The signer treats [`LogError::Conflict`], [`LogError::WrongKey`] and
+/// [`LogError::Replaced`] as fatal (it stops signing); other errors from a
+/// background extension are retried with backoff.
 pub trait IndexLog: Send + Sync {
     /// The durable high-water mark for `key` (every index below it may have
     /// been used), or `None` if the log has no record for `key`.
@@ -144,94 +152,209 @@ where
 }
 
 const SLOT: usize = 64;
+/// Offset of the second slot: a different sector and page from the first,
+/// so a torn write of one slot cannot damage the other.
+const SLOT1: u64 = 4096;
 const MAGIC: &[u8; 8] = b"XMSSIDX1";
 
 /// A durable single-key log in one small file.
 ///
-/// The file holds two 64-byte slots (magic, key id, sequence number,
-/// high-water mark, checksum). Each `advance` overwrites the older slot with
-/// `pwrite` + `fdatasync`, so a torn write can only damage the slot being
-/// written and the previous value stays readable. The file is locked
-/// exclusively (`flock`) for the lifetime of the handle, so a second process
-/// cannot open the same key's log.
+/// The file holds two 64-byte slots, at offsets 0 and 4096 (magic, key id,
+/// sequence number, high-water mark, truncated SHA-256 checksum). Each
+/// `advance` overwrites the slot *not* holding the newest valid record with
+/// `pwrite` + `fdatasync`, so a torn write can only damage that slot and
+/// the previous value stays readable. The file is locked exclusively
+/// (`flock`) for the lifetime of the handle, so a second handle or process
+/// cannot open the same log.
+///
+/// `flock` locks the inode, not the path, so before every write the handle
+/// also checks that the path still names its inode and that the file still
+/// holds the record it last wrote: a log replaced by rename, unlinked, or
+/// overwritten in place (e.g. a backup restored with `cp`) fails with
+/// [`LogError::Replaced`] or [`LogError::Conflict`] instead of letting two
+/// signers use the same indices.
 pub struct FileIndexLog {
     path: PathBuf,
     inner: Mutex<FileInner>,
 }
 
-struct FileInner {
-    file: File,
-    /// Key, sequence number and value of the newest valid slot.
-    cur: Option<(KeyId, u64, u64)>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Record {
+    key: KeyId,
+    seq: u64,
+    high: u64,
 }
 
-fn encode_slot(key: &KeyId, seq: u64, high: u64) -> [u8; SLOT] {
+struct FileInner {
+    file: File,
+    /// Device and inode of the open file.
+    id: (u64, u64),
+    /// The newest valid record and the slot (0 or 1) holding it.
+    cur: Option<(Record, usize)>,
+    /// A record whose write failed (it may or may not be in the file).
+    failed: Option<Record>,
+}
+
+fn slot_offset(slot: usize) -> u64 {
+    if slot == 0 { 0 } else { SLOT1 }
+}
+
+fn encode_slot(r: &Record) -> [u8; SLOT] {
     let mut b = [0u8; SLOT];
     b[..8].copy_from_slice(MAGIC);
-    b[8..40].copy_from_slice(&key.0);
-    b[40..48].copy_from_slice(&seq.to_le_bytes());
-    b[48..56].copy_from_slice(&high.to_le_bytes());
+    b[8..40].copy_from_slice(&r.key.0);
+    b[40..48].copy_from_slice(&r.seq.to_le_bytes());
+    b[48..56].copy_from_slice(&r.high.to_le_bytes());
     let c = sha256::sha256(&b[..56]);
     b[56..].copy_from_slice(&c[..8]);
     b
 }
 
-fn decode_slot(b: &[u8]) -> Option<(KeyId, u64, u64)> {
-    if b.len() < SLOT || &b[..8] != MAGIC || sha256::sha256(&b[..56])[..8] != b[56..64] {
+fn decode_slot(b: &[u8]) -> Option<Record> {
+    let b = b.get(..SLOT)?;
+    if &b[..8] != MAGIC || sha256::sha256(&b[..56])[..8] != b[56..64] {
         return None;
     }
-    Some((
-        KeyId(b[8..40].try_into().unwrap()),
-        u64::from_le_bytes(b[40..48].try_into().unwrap()),
-        u64::from_le_bytes(b[48..56].try_into().unwrap()),
-    ))
+    Some(Record {
+        key: KeyId(b[8..40].try_into().unwrap()),
+        seq: u64::from_le_bytes(b[40..48].try_into().unwrap()),
+        high: u64::from_le_bytes(b[48..56].try_into().unwrap()),
+    })
+}
+
+/// Picks the newest of the two slots (`None` for an empty file).
+fn newest(slots: [Option<Record>; 2], empty: bool) -> Result<Option<(Record, usize)>, LogError> {
+    match slots {
+        _ if empty => Ok(None),
+        [Some(a), Some(b)] => {
+            if a.key != b.key {
+                return Err(LogError::Corrupt("slots name different keys"));
+            }
+            let (new, old, slot) = if b.seq > a.seq { (b, a, 1) } else { (a, b, 0) };
+            if new.high < old.high {
+                return Err(LogError::Corrupt("high-water mark decreased"));
+            }
+            Ok(Some((new, slot)))
+        }
+        [Some(a), None] => Ok(Some((a, 0))),
+        [None, Some(b)] => Ok(Some((b, 1))),
+        [None, None] => Err(LogError::Corrupt("no valid slot")),
+    }
+}
+
+fn lock_file(file: &File) -> Result<(), LogError> {
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => LogError::Locked,
+        std::fs::TryLockError::Error(e) => LogError::Io(e),
+    })
 }
 
 impl FileIndexLog {
-    /// Opens (creating if needed) the log file at `path` and locks it.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
+    /// Creates a new, empty log file at `path` (fails if it exists) and
+    /// locks it. The key's record is written by the first `advance`
+    /// ([`crate::Signer::create`]).
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, LogError> {
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        file.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => LogError::Locked,
-            std::fs::TryLockError::Error(e) => LogError::Io(e),
-        })?;
+            .create_new(true)
+            .open(path.as_ref())?;
+        Self::from_file(path.as_ref(), file)
+    }
+
+    /// Opens and locks an existing log file. A missing file is an error
+    /// (`Io` with `NotFound`), so a wrong path or an unmounted volume cannot
+    /// pass for a fresh log. An empty file (a crash between [`create`] and
+    /// the first record) has no record.
+    ///
+    /// [`create`]: FileIndexLog::create
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())?;
+        Self::from_file(path.as_ref(), file)
+    }
+
+    fn from_file(path: &Path, mut file: File) -> Result<Self, LogError> {
+        lock_file(&file)?;
+        let m = file.metadata()?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
-        let cur = if buf.is_empty() {
-            None
-        } else {
-            let a = decode_slot(&buf);
-            let b = buf.get(SLOT..).and_then(decode_slot);
-            let best = match (a, b) {
-                (Some(a), Some(b)) => {
-                    if a.0 != b.0 {
-                        return Err(LogError::Corrupt("slots name different keys"));
-                    }
-                    let (new, old) = if a.1 > b.1 { (a, b) } else { (b, a) };
-                    if new.2 < old.2 {
-                        return Err(LogError::Corrupt("high-water mark decreased"));
-                    }
-                    new
-                }
-                (Some(x), None) | (None, Some(x)) => x,
-                (None, None) => return Err(LogError::Corrupt("no valid slot")),
-            };
-            Some(best)
+        let slots = [
+            decode_slot(&buf),
+            buf.get(SLOT1 as usize..).and_then(decode_slot),
+        ];
+        let cur = newest(slots, buf.is_empty())?;
+        let log = FileIndexLog {
+            path: path.to_path_buf(),
+            inner: Mutex::new(FileInner {
+                file,
+                id: (m.dev(), m.ino()),
+                cur,
+                failed: None,
+            }),
         };
-        Ok(FileIndexLog {
-            path,
-            inner: Mutex::new(FileInner { file, cur }),
-        })
+        // The path may have been replaced between open and lock.
+        log.check(&log.inner.lock().unwrap())?;
+        Ok(log)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Checks that the path still names the locked file and that the file
+    /// still holds the newest record this handle knows of.
+    fn check(&self, g: &FileInner) -> Result<(), LogError> {
+        let fm = g.file.metadata()?;
+        let pm = match std::fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LogError::Replaced);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if fm.nlink() == 0 || (pm.dev(), pm.ino()) != g.id {
+            return Err(LogError::Replaced);
+        }
+        let mut b = [[0u8; SLOT]; 2];
+        let mut slots = [None; 2];
+        for (i, b) in b.iter_mut().enumerate() {
+            match g.file.read_exact_at(b, slot_offset(i)) {
+                Ok(()) => slots[i] = decode_slot(b),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let conflict = |r: Option<Record>| LogError::Conflict {
+            current: r.map(|r| r.high),
+        };
+        match g.cur {
+            None => {
+                if slots.iter().flatten().any(|r| Some(*r) != g.failed) {
+                    return Err(conflict(
+                        slots.iter().flatten().copied().max_by_key(|r| r.seq),
+                    ));
+                }
+            }
+            Some((cur, slot)) => {
+                // The newest record must be intact; the other slot may hold
+                // an older record, garbage, our own failed write, or (right
+                // after creation) the same record.
+                if slots[slot] != Some(cur) {
+                    return Err(conflict(slots[slot]));
+                }
+                if let Some(o) = slots[1 - slot]
+                    && o.seq >= cur.seq
+                    && o != cur
+                    && Some(o) != g.failed
+                {
+                    return Err(conflict(Some(o)));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -239,28 +362,48 @@ impl IndexLog for FileIndexLog {
     fn load(&self, key: &KeyId) -> Result<Option<u64>, LogError> {
         match self.inner.lock().unwrap().cur {
             None => Ok(None),
-            Some((k, _, high)) if k == *key => Ok(Some(high)),
+            Some((r, _)) if r.key == *key => Ok(Some(r.high)),
             Some(_) => Err(LogError::WrongKey),
         }
     }
 
     fn advance(&self, key: &KeyId, prev: Option<u64>, new: u64) -> Result<(), LogError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (g.cur, prev) {
-            (Some((k, _, _)), _) if k != *key => return Err(LogError::WrongKey),
-            (Some((_, seq, high)), Some(p)) if high == p && new > p => {
-                let slot = encode_slot(key, seq + 1, new);
-                g.file.write_all_at(&slot, ((seq + 1) % 2) * SLOT as u64)?;
+            (Some((r, _)), _) if r.key != *key => return Err(LogError::WrongKey),
+            (Some((r, slot)), Some(p)) if r.high == p && new > p => {
+                self.check(&g)?;
+                // Overwrite the other slot; after a failed write that is
+                // the same slot again, so the newest durable record is
+                // never touched.
+                let rec = Record {
+                    key: *key,
+                    seq: r.seq + 1,
+                    high: new,
+                };
+                let target = 1 - slot;
+                g.failed = Some(rec);
+                g.file
+                    .write_all_at(&encode_slot(&rec), slot_offset(target))?;
                 g.file.sync_data()?;
-                g.cur = Some((*key, seq + 1, new));
+                g.failed = None;
+                g.cur = Some((rec, target));
             }
             (None, None) => {
+                self.check(&g)?;
                 // Create: write both slots, then make the file and its
                 // directory entry durable.
-                let mut both = [0u8; 2 * SLOT];
-                both[..SLOT].copy_from_slice(&encode_slot(key, 0, new));
-                both[SLOT..].copy_from_slice(&encode_slot(key, 0, new));
-                g.file.write_all_at(&both, 0)?;
+                let rec = Record {
+                    key: *key,
+                    seq: 0,
+                    high: new,
+                };
+                g.failed = Some(rec);
+                g.file.write_all_at(&encode_slot(&rec), 0)?;
+                g.file.write_all_at(&encode_slot(&rec), SLOT1)?;
                 g.file.sync_all()?;
                 let dir = self
                     .path
@@ -268,11 +411,12 @@ impl IndexLog for FileIndexLog {
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new("."));
                 File::open(dir)?.sync_all()?;
-                g.cur = Some((*key, 0, new));
+                g.failed = None;
+                g.cur = Some((rec, 0));
             }
             (cur, _) => {
                 return Err(LogError::Conflict {
-                    current: cur.map(|c| c.2),
+                    current: cur.map(|c| c.0.high),
                 });
             }
         }

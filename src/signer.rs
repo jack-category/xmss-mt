@@ -32,9 +32,9 @@
 //! Indices are handed out in order and only below the durable high-water
 //! mark of the [`IndexLog`]; see [`crate::index_log`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::hash::{HashCtx, Node, Scratch, SecretCtx, hash_message, wots_digits, write_node};
@@ -57,10 +57,13 @@ pub struct SignerConfig {
     /// of the current tree's consumption (bounds chain-cache memory to
     /// `2^h' + lookahead` leaves). Clamped to at least two chunks.
     pub lookahead: u32,
-    /// Indices reserved per durable log write.
+    /// Indices reserved per durable log write. A crash loses up to
+    /// `reserve_chunk + reserve_low_water` indices. Clamped to
+    /// `max(1, 2^h / 256)` so that small keys survive many restarts.
     pub reserve_chunk: u64,
     /// Background maintenance extends the reservation when fewer than this
-    /// many reserved indices remain.
+    /// many reserved indices remain. Clamped to the effective
+    /// `reserve_chunk`.
     pub reserve_low_water: u64,
     /// When the reservation is used up: block on the log (`true`) or fail
     /// with [`Error::ReservationUnavailable`] (`false`).
@@ -177,7 +180,8 @@ struct Layer {
     /// (layers >= 1) WOTS+ signature of the *next* root of the layer below:
     /// (that tree's index, signature).
     next_root_sig: Option<(u64, Vec<Node>)>,
-    root_sig_in_flight: bool,
+    /// Lower-layer tree whose root a background job is signing.
+    root_sig_in_flight: Option<u64>,
 }
 
 struct State {
@@ -294,9 +298,9 @@ impl State {
             if let Some(b) = &lo[j - 1].next
                 && b.complete
                 && hi[0].next_root_sig.is_none()
-                && !hi[0].root_sig_in_flight
+                && hi[0].root_sig_in_flight != Some(b.tree)
             {
-                hi[0].root_sig_in_flight = true;
+                hi[0].root_sig_in_flight = Some(b.tree);
                 return Some(Job::RootSig {
                     layer: j as u32,
                     below_tree: b.tree,
@@ -315,7 +319,7 @@ impl State {
                 continue;
             };
             let end = (c as u32 + 1) * k.chunk;
-            if j == 0 && k.stride.is_some() && end > consumed + k.lookahead {
+            if j == 0 && k.stride.is_some() && end > consumed.saturating_add(k.lookahead) {
                 continue;
             }
             b.chunks[c] = ChunkState::InFlight;
@@ -382,7 +386,11 @@ impl State {
                 sig,
             } => {
                 let j = layer as usize;
-                self.layers[j].root_sig_in_flight = false;
+                // A stale job (its tree rolled over meanwhile) must not clear
+                // the flag of a newer one.
+                if self.layers[j].root_sig_in_flight == Some(below_tree) {
+                    self.layers[j].root_sig_in_flight = None;
+                }
                 if self.layers[j - 1]
                     .next
                     .as_ref()
@@ -416,30 +424,22 @@ impl State {
                 .expect("next tree exists while indices remain");
             debug_assert_eq!(b.tree, t);
             if !b.complete {
-                // Maintenance fell behind: finish the tree here.
-                for c in 0..b.chunks.len() {
-                    if b.chunks[c] != ChunkState::Done {
-                        let first = c as u32 * k.chunk;
-                        let ch = tree::chunk(
-                            &k.ctx,
-                            &k.sctx,
-                            j as u32,
-                            t,
-                            first,
-                            k.chunk,
-                            k.capture_for(j as u32),
-                            s,
-                        );
-                        for (lv, row) in ch.rows.iter().enumerate() {
-                            for (i, v) in row.iter().enumerate() {
-                                b.put(lv as u32, (first >> lv) + i as u32, *v);
-                            }
+                // Maintenance fell behind: finish the tree here. Chunks in
+                // flight are recomputed; their late results are discarded.
+                let firsts: Vec<u32> = (0..b.chunks.len())
+                    .filter(|&c| b.chunks[c] != ChunkState::Done)
+                    .map(|c| c as u32 * k.chunk)
+                    .collect();
+                for ch in chunks_parallel(k, j as u32, t, &firsts) {
+                    for (lv, row) in ch.rows.iter().enumerate() {
+                        for (i, v) in row.iter().enumerate() {
+                            b.put(lv as u32, (ch.first >> lv) + i as u32, *v);
                         }
-                        b.chunks[c] = ChunkState::Done;
-                        if j == 0 {
-                            for (leaf, slot) in ch.slots {
-                                self.next_chains[leaf as usize] = Some(slot);
-                            }
+                    }
+                    b.chunks[(ch.first / k.chunk) as usize] = ChunkState::Done;
+                    if j == 0 {
+                        for (leaf, slot) in ch.slots {
+                            self.next_chains[leaf as usize] = Some(slot);
                         }
                     }
                 }
@@ -471,12 +471,107 @@ impl State {
                         _ => unreachable!(),
                     },
                 };
-                up.root_sig_in_flight = false;
+                if up.root_sig_in_flight == Some(t) {
+                    up.root_sig_in_flight = None;
+                }
             }
         }
         if rolled {
             self.upper = Arc::new(upper_bytes(k, &self.layers, idx));
         }
+    }
+}
+
+/// Computes chunks `firsts` of `tree` at `layer`, on scoped threads when
+/// there are several. Not rayon: this runs under the state lock, and a rayon
+/// worker waiting in a join may steal a task (e.g. another `sign`) that
+/// blocks on that same lock.
+fn chunks_parallel(k: &KeyCtx, layer: u32, tree: u64, firsts: &[u32]) -> Vec<Chunk> {
+    let run = |first: u32, s: &mut Scratch| {
+        tree::chunk(
+            &k.ctx,
+            &k.sctx,
+            layer,
+            tree,
+            first,
+            k.chunk,
+            k.capture_for(layer),
+            s,
+        )
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(CATCHUP_THREADS)
+        .min(firsts.len());
+    if threads <= 1 {
+        let mut s = Scratch::default();
+        return firsts.iter().map(|&f| run(f, &mut s)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut s = Scratch::default();
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&first) = firsts.get(i) else {
+                return out;
+            };
+            out.push(run(first, &mut s));
+        }
+    };
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
+        let mut out = work();
+        for h in hs {
+            out.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        out
+    })
+}
+
+/// Upper bound on threads for a synchronous catch-up.
+const CATCHUP_THREADS: usize = 8;
+
+/// Consumed chain-cache entries queued for maintenance to wipe; beyond this
+/// `sign` wipes inline (bounds how many used leaves' secrets linger).
+const WIPE_QUEUE: usize = 32;
+
+/// Background log extension backoff after a failure.
+const BACKOFF_MIN: Duration = Duration::from_millis(10);
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Locks a mutex whose data stays consistent even if a holder panicked.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Detects `fork()`: a forked child holds a copy of every signer with the
+/// same reservation, so it must not sign.
+mod fork_guard {
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    static REGISTER: Once = Once::new();
+
+    extern "C" fn in_child() {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Registers the handler (once) and returns the current generation.
+    pub(super) fn register() -> u64 {
+        REGISTER.call_once(|| {
+            // SAFETY: registers a handler that only touches an atomic
+            // (async-signal-safe), with no prepare/parent handlers.
+            let rc = unsafe { libc::pthread_atfork(None, None, Some(in_child)) };
+            assert_eq!(rc, 0, "pthread_atfork failed");
+        });
+        GENERATION.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(Ordering::Relaxed)
     }
 }
 
@@ -510,6 +605,9 @@ struct Reservation {
     next: u64,
     limit: u64,
     poisoned: bool,
+    /// After a log error, background extension waits until then.
+    retry_at: Option<Instant>,
+    backoff: Duration,
 }
 
 struct Inner {
@@ -523,6 +621,8 @@ struct Inner {
     wake_cv: Condvar,
     /// Consumed chain-cache entries awaiting their wipe.
     wipe: Mutex<Vec<ChainSlot>>,
+    /// `fork_guard` generation at creation.
+    fork_gen: u64,
 }
 
 /// A stateful signer for one key. `Send + Sync`; share it with `Arc`.
@@ -566,6 +666,9 @@ impl Signer {
         cfg: SignerConfig,
         floor: u64,
     ) -> Result<Self, Error> {
+        if floor >= sk.params.max_signatures() {
+            return Err(Error::Exhausted);
+        }
         let key_id = sk.public_key().key_id();
         let start = match log.load(&key_id)? {
             Some(h) if h >= floor => h,
@@ -600,11 +703,16 @@ impl Signer {
     fn new(
         sk: &SecretKey,
         log: Box<dyn IndexLog>,
-        cfg: SignerConfig,
+        mut cfg: SignerConfig,
         start: u64,
         create: bool,
     ) -> Result<Self, Error> {
         let params = sk.params;
+        let fork_gen = fork_guard::register();
+        cfg.reserve_chunk = cfg
+            .reserve_chunk
+            .clamp(1, (params.max_signatures() >> 8).max(1));
+        cfg.reserve_low_water = cfg.reserve_low_water.min(cfg.reserve_chunk);
         if start >= params.max_signatures() {
             return Err(Error::Exhausted);
         }
@@ -622,16 +730,13 @@ impl Signer {
             ctx: HashCtx::new(&sk.pub_seed),
             sctx: sk.secret_ctx(),
             stride: cfg.effective_stride(&params),
-            lookahead: cfg.lookahead.max(2 * chunk),
+            lookahead: cfg.lookahead.max(2 * chunk).min(params.leaves_per_tree()),
             chunk,
         };
         let state = build_state(&k, start);
-        if create {
-            let first = cfg.reserve_chunk.clamp(1, params.max_signatures());
-            log.advance(&k.key_id, None, first)?;
-        }
         let limit = if create {
-            cfg.reserve_chunk.clamp(1, params.max_signatures())
+            log.advance(&k.key_id, None, cfg.reserve_chunk)?;
+            cfg.reserve_chunk
         } else {
             start
         };
@@ -644,11 +749,14 @@ impl Signer {
                 next: start,
                 limit,
                 poisoned: false,
+                retry_at: None,
+                backoff: Duration::ZERO,
             }),
             advance_lock: Mutex::new(()),
             wake: Mutex::new(Wake::default()),
             wake_cv: Condvar::new(),
-            wipe: Mutex::new(Vec::new()),
+            wipe: Mutex::new(Vec::with_capacity(WIPE_QUEUE)),
+            fork_gen,
         });
         let signer = Signer { inner };
         if !create {
@@ -668,7 +776,7 @@ impl Signer {
 
     /// The next index that will be used.
     pub fn next_index(&self) -> u64 {
-        self.inner.res.lock().unwrap().next
+        lock(&self.inner.res).next
     }
 
     /// Signatures left before the key is exhausted.
@@ -678,7 +786,7 @@ impl Signer {
 
     /// Durable high-water mark (indices below it may have been used).
     pub fn reserved_until(&self) -> u64 {
-        self.inner.res.lock().unwrap().limit
+        lock(&self.inner.res).limit
     }
 
     /// Signs `msg`, consuming one index.
@@ -696,8 +804,15 @@ impl Signer {
         if out.len() != k.params.sig_bytes() {
             return Err(Error::InvalidLength);
         }
+        // Before any lock: in a forked child, a lock may be held forever by
+        // a thread that does not exist there.
+        if inner.forked() {
+            return Err(Error::Poisoned);
+        }
         let parts = {
-            let mut st = inner.state.lock().unwrap();
+            // A panic under the state lock (a bug) may have left the caches
+            // inconsistent.
+            let mut st = inner.state.lock().map_err(|_| Error::Poisoned)?;
             let idx = inner.take_index()?;
             let mut s = Scratch::default();
             st.ensure_ready(k, idx, &mut s);
@@ -716,10 +831,12 @@ impl Signer {
         // Wiping a consumed chain-cache entry (up to 34 KiB of volatile
         // stores) is left to maintenance, off the signing path.
         if let Some(slot) = parts.chains {
-            let mut q = inner.wipe.lock().unwrap();
-            q.push(slot);
-            if q.len() > 256 {
-                q.clear();
+            let mut q = lock(&inner.wipe);
+            if q.len() < WIPE_QUEUE {
+                q.push(slot);
+            } else {
+                drop(q);
+                drop(slot);
             }
         }
         inner.kick();
@@ -728,12 +845,15 @@ impl Signer {
 
     /// Runs one unit of background work (reservation extension, a 16-leaf
     /// chunk of a next tree, or a root signature). Returns `false` when
-    /// there was nothing to do.
+    /// there was nothing to do. A failed background log write is retried
+    /// with backoff (10 ms doubling to 1 s); it surfaces as an error from
+    /// `sign` only once the reservation runs out.
     pub fn maintain(&self) -> bool {
         self.inner.maintain()
     }
 
-    /// Runs background work until none is left.
+    /// Runs background work until none is left (or only a failing log
+    /// extension is).
     pub fn maintain_all(&self) {
         while self.inner.maintain() {}
     }
@@ -751,7 +871,7 @@ impl Signer {
                     if inner.maintain() {
                         continue;
                     }
-                    let mut g = inner.wake.lock().unwrap();
+                    let mut g = lock(&inner.wake);
                     if !g.pending {
                         g.parked += 1;
                         g = inner
@@ -759,7 +879,7 @@ impl Signer {
                             .wait_timeout_while(g, Duration::from_millis(100), |w| {
                                 !w.pending && !stop2.load(Ordering::Acquire)
                             })
-                            .unwrap()
+                            .unwrap_or_else(PoisonError::into_inner)
                             .0;
                         g.parked -= 1;
                     }
@@ -776,10 +896,16 @@ impl Signer {
 }
 
 impl Inner {
+    /// Whether this is a forked child of the process that made the signer.
+    #[inline]
+    fn forked(&self) -> bool {
+        fork_guard::generation() != self.fork_gen
+    }
+
     /// Signals the maintenance thread; the futex wake only happens when it
     /// is actually parked.
     fn kick(&self) {
-        let mut w = self.wake.lock().unwrap();
+        let mut w = lock(&self.wake);
         w.pending = true;
         if w.parked > 0 {
             self.wake_cv.notify_one();
@@ -791,7 +917,7 @@ impl Inner {
     fn take_index(&self) -> Result<u64, Error> {
         loop {
             {
-                let mut r = self.res.lock().unwrap();
+                let mut r = lock(&self.res);
                 if r.poisoned {
                     return Err(Error::Poisoned);
                 }
@@ -812,13 +938,33 @@ impl Inner {
         }
     }
 
+    /// Extends the reservation from the background if it is below the
+    /// low-water mark and no backoff is pending. Returns whether the log
+    /// advanced.
+    fn extend_background(&self) -> bool {
+        let want = {
+            let r = lock(&self.res);
+            !r.poisoned
+                && r.limit < self.k.params.max_signatures()
+                && r.limit - r.next < self.cfg.reserve_low_water
+                && r.retry_at.is_none_or(|t| Instant::now() >= t)
+        };
+        want && matches!(self.extend(false), Ok(true))
+    }
+
     /// Extends the durable reservation. With `urgent`, only if it is used
-    /// up; otherwise only if it is below the low-water mark.
-    fn extend(&self, urgent: bool) -> Result<(), Error> {
-        let _g = self.advance_lock.lock().unwrap();
+    /// up; otherwise only if it is below the low-water mark. Returns whether
+    /// the log advanced.
+    fn extend(&self, urgent: bool) -> Result<bool, Error> {
+        // A forked child (e.g. calling `maintain`) must not move the
+        // parent's log either.
+        if self.forked() {
+            return Err(Error::Poisoned);
+        }
+        let _g = lock(&self.advance_lock);
         let max = self.k.params.max_signatures();
         let (next, limit) = {
-            let r = self.res.lock().unwrap();
+            let r = lock(&self.res);
             if r.poisoned {
                 return Err(Error::Poisoned);
             }
@@ -829,53 +975,58 @@ impl Inner {
         } else {
             limit - next < self.cfg.reserve_low_water
         };
-        if !needed || limit >= max {
-            return if urgent && next >= limit {
+        if !needed {
+            return Ok(false);
+        }
+        if limit >= max {
+            return if urgent {
                 Err(Error::Exhausted)
             } else {
-                Ok(())
+                Ok(false)
             };
         }
-        let new = limit.saturating_add(self.cfg.reserve_chunk.max(1)).min(max);
+        let new = limit.saturating_add(self.cfg.reserve_chunk).min(max);
         match self.log.advance(&self.k.key_id, Some(limit), new) {
             Ok(()) => {
-                self.res.lock().unwrap().limit = new;
-                Ok(())
+                let mut r = lock(&self.res);
+                r.limit = new;
+                r.retry_at = None;
+                r.backoff = Duration::ZERO;
+                Ok(true)
             }
-            Err(e @ (LogError::Conflict { .. } | LogError::WrongKey)) => {
-                self.res.lock().unwrap().poisoned = true;
+            Err(e @ (LogError::Conflict { .. } | LogError::WrongKey | LogError::Replaced)) => {
+                lock(&self.res).poisoned = true;
                 Err(Error::Log(e))
             }
-            Err(e) => Err(if urgent {
-                Error::Log(e)
-            } else {
-                Error::ReservationUnavailable
-            }),
+            Err(e) => {
+                let mut r = lock(&self.res);
+                r.backoff = (r.backoff * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
+                r.retry_at = Some(Instant::now() + r.backoff);
+                Err(if urgent {
+                    Error::Log(e)
+                } else {
+                    Error::ReservationUnavailable
+                })
+            }
         }
     }
 
     fn maintain(&self) -> bool {
-        let wiped = std::mem::take(&mut *self.wipe.lock().unwrap());
-        drop(wiped);
-        let reserved = {
-            let r = self.res.lock().unwrap();
-            !r.poisoned
-                && r.limit < self.k.params.max_signatures()
-                && r.limit - r.next < self.cfg.reserve_low_water
+        drop(std::mem::take(&mut *lock(&self.wipe)));
+        let extended = self.extend_background();
+        // A poisoned state lock: `sign` reports it; nothing to maintain.
+        let Ok(mut st) = self.state.lock() else {
+            return extended;
         };
-        if reserved {
-            let _ = self.extend(false);
-        }
-        let job = self.lock_state().next_job(&self.k);
-        let Some(job) = job else { return reserved };
+        let job = st.next_job(&self.k);
+        drop(st);
+        let Some(job) = job else { return extended };
         let mut s = Scratch::default();
         let r = self.k.run(job, &mut s);
-        self.lock_state().commit(&self.k, r, &mut s);
+        if let Ok(mut st) = self.state.lock() {
+            st.commit(&self.k, r, &mut s);
+        }
         true
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
     }
 
     /// Builds the signature from the picked-up pieces (no lock held).
@@ -942,7 +1093,7 @@ fn build_state(k: &KeyCtx, start: u64) -> State {
             next: (t + 1 < p.trees_at_layer(j as u32)).then(|| Builder::new(k, t + 1)),
             root_sig: Vec::new(),
             next_root_sig: None,
-            root_sig_in_flight: false,
+            root_sig_in_flight: None,
         });
     }
     let mut s = Scratch::default();
@@ -980,7 +1131,10 @@ pub struct MaintenanceHandle {
 impl Drop for MaintenanceHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.inner.kick();
+        // Wake every parked thread: with several handles, `notify_one` could
+        // pick a thread other than this handle's.
+        lock(&self.inner.wake).pending = true;
+        self.inner.wake_cv.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

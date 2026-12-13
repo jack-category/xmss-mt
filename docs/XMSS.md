@@ -15,9 +15,9 @@ let sk = SecretKey::generate(Params::XMSSMT_SHA2_60_6_256)?;
 let pk = sk.public_key();                 // pk.to_bytes(): OID || root || PUB_SEED (68 bytes)
 let sk_bytes = sk.to_bytes();             // our own format: seeds + root, no index
 
-// First use of a key: create its index record.
-let signer = Signer::create(&sk, FileIndexLog::open("/var/lib/node/xmss.idx")?, SignerConfig::default())?;
-// Every later start: resume at the durable high-water mark.
+// First use of a key: create its log file (fails if it exists) and index record.
+let signer = Signer::create(&sk, FileIndexLog::create("/var/lib/node/xmss.idx")?, SignerConfig::default())?;
+// Every later start: resume at the durable high-water mark (the file must exist).
 let signer = Signer::open(&sk, FileIndexLog::open("/var/lib/node/xmss.idx")?, SignerConfig::default())?;
 let _maintenance = signer.spawn_maintenance();     // background thread; stops when dropped
 
@@ -32,8 +32,9 @@ let results = xmss_mt::verify_batch(&[(&v, &b"consensus message"[..], &sig[..])]
 ```
 
 `Signer` is `Send + Sync`; share one instance per key (`Arc<Signer>`). There must be exactly one
-signer per key: `FileIndexLog` enforces this per file with `flock`, and the compare-and-set in
-`IndexLog::advance` catches a second writer.
+signer per key: `FileIndexLog` enforces this per file with `flock` and checks before every write
+that the file was not replaced; the compare-and-set in `IndexLog::advance` catches a second
+writer. A forked child's copy of a signer refuses to sign (`Poisoned`).
 
 Supported parameter sets are the SP 800-208 SHA-256 n = 32 sets: XMSS-SHA2_{10,16,20}_256 and
 XMSSMT-SHA2_{20/2, 20/4, 40/2, 40/4, 40/8, 60/3, 60/6, 60/12}_256. `Params::custom(h, d)` makes
@@ -66,10 +67,14 @@ lock: r = PRF(SK_PRF, idx), H_msg, the remaining chain steps, the layer-0 bytes,
 compressions). `spawn_maintenance` starts a thread for it, and it can be called more than once for
 more threads (jobs are distinct chunks). Alternatively, call `maintain()` from your own scheduler.
 Maintenance also wipes consumed cache entries and extends the index reservation before it runs out.
+Budget one maintenance thread per ~10 K signatures/s (see the load test below); consensus rates
+need one. If maintenance falls behind, the signature that needs an unfinished tree finishes it
+itself, on up to 8 scoped threads (not rayon: this happens under the signer's lock, and a rayon
+worker could steal a task that blocks on that same lock).
 
 **Restart.** Nothing but the index high-water mark is persisted. `Signer::open` rebuilds the
 current subtree of every layer (the d trees) and the upper-layer root signatures; the next trees
-fill in through maintenance. For 60/6 this takes ~60 ms on 8 threads.
+fill in through maintenance. For 60/6 this takes ~35 ms on 8 threads.
 
 ## Index safety (the WAL hook)
 
@@ -85,19 +90,34 @@ pub trait IndexLog: Send + Sync {
   high-water mark. A crash loses at most the unused rest of the reservation; those indices are
   never reissued.
 - **Reservations.** Indices are reserved `reserve_chunk` at a time (default 4096). Maintenance
-  extends the reservation when fewer than `reserve_low_water` remain, so the signing thread
-  normally never waits for fsync. When the reservation is used up, `sign` either blocks on the log
-  (`block_on_reservation = true`, the default) or returns `ReservationUnavailable`.
-- **Conflicts.** A `Conflict` (another writer, or a rolled-back log) poisons the signer
-  permanently.
+  extends the reservation when fewer than `reserve_low_water` (default 2048) remain, so the
+  signing thread normally never waits for fsync. When the reservation is used up, `sign` either
+  blocks on the log (`block_on_reservation = true`, the default) or returns
+  `ReservationUnavailable`. A crash loses at most `reserve_chunk + reserve_low_water` indices.
+  `reserve_chunk` is clamped to 2^h / 256 (at least 1) and `reserve_low_water` to `reserve_chunk`,
+  so a small key survives at least 128 restarts. The 60-height sets are not affected.
+- **Log failures.** A failed background extension is retried with exponential backoff (10 ms
+  doubling to 1 s), so a broken disk does not make the maintenance thread spin. `sign` sees the
+  error only once the reservation is used up.
+- **Fatal errors.** `Conflict` (another writer, or a rolled-back log), `WrongKey` and `Replaced`
+  poison the signer permanently: every later `sign` returns `Poisoned`. So does use after `fork()`
+  in the child, and a panic while the signer's state lock was held.
 - **Unknown keys.** `Signer::open` fails with `UnknownKeyState` if the log has no record, so a
   restored or copied key cannot silently restart at index 0. `Signer::open_with_floor` is the
   explicit disaster-recovery override.
 - **Implementations:**
-  - `FileIndexLog` is durable: one file per key, two checksummed 64-byte slots written
-    alternately with `pwrite` and `fdatasync`, with the file and its directory fsynced on creation,
-    and `flock` held for the handle's lifetime. A torn write can only damage the slot being
-    written.
+  - `FileIndexLog` is durable: one file per key with two checksummed 64-byte slots, at offsets 0
+    and 4096 so that they never share a sector or page. Each write goes to the slot *not* holding
+    the newest valid record, with `pwrite` and `fdatasync`. The file and its directory are fsynced
+    on creation, and `flock` is held for the handle's lifetime. A torn write can only damage the
+    slot being written, and a failed write is retried into the same slot.
+  - `flock` locks the inode, not the path. So before every write `FileIndexLog` checks that the
+    path still names its inode (else `Replaced`), and that the file still holds the record it
+    last wrote (else `Conflict`). This catches a log replaced by rename, unlinked, or overwritten in
+    place with an old backup. It is a check at each log write, not a lock: a second signer
+    started on a replaced file can still use indices until the first signer's next write.
+  - `FileIndexLog::create` makes a new file and fails if one exists. `FileIndexLog::open` requires
+    an existing file, so a wrong path or an unmounted volume is an error, not an empty log.
   - `MemoryIndexLog` is for tests only.
   - `FnIndexLog` wraps two closures for an application-provided store.
 
@@ -146,7 +166,18 @@ critical path, with maintenance run between signatures.
 - **Verification:** 244 µs full; **41 µs** with `Verifier` once the subtree's upper layers are
   cached.
 - **Sustained signing rate:** limited by maintenance, at ~11–13 K signatures/s per maintenance
-  thread.
+  thread. Paced load (`examples/xmss_load.rs`, s = 4, one maintenance thread per 10 K/s):
+
+  | rate | maintenance threads | sign p99 | sign max |
+  |---|---|---|---|
+  | 10 K/s | 1 | 10.7 µs | 16 µs |
+  | 20 K/s | 2 | 10.9 µs | 23 µs |
+  | 30 K/s | 3 | 11.3 µs | 53 µs |
+  | 60 K/s | 6 | 11.5 µs | 1.4 ms (rollover catch-up) |
+
+  With extra threads, maintenance scales almost linearly up to the core count. A run on a busy
+  machine shows p99 of 12–14 µs at 10 K/s, the same for builds with and without the latest
+  changes.
 
 **XMSSMT-SHA2_60/12_256** (27,688 bytes): sign p50 is 3.1 µs at s = 1 and 9.8 µs at s = 4.
 Maintenance is ~70 µs per signature, open takes 15 ms, verification is 469 µs full and 41 µs
@@ -165,8 +196,12 @@ gigabytes. Keygen and open take seconds on 16 cores.
     liboqs mishandle, under every cache and maintenance mode, each signature compared with a
     freshly rebuilt signer;
   - 2,100 sequential 20/4 signatures across rollovers, matching the reference vectors;
-  - restart, reservation, conflict, concurrency, file-log torn-write recovery, and the caching
-    verifier.
+  - restart, reservation (including clamping for small keys), conflict, concurrency, and the
+    caching verifier;
+  - the file log: torn-write recovery, writes never landing on the only intact slot, and detection
+    of a log file that was renamed over, unlinked, or overwritten in place;
+  - log-failure backoff (no hang, no spin, recovery), a forked child refusing to sign, and
+    `open_with_floor` refusing a floor past the end of the key.
 - `cargo test --release -- --ignored` adds the h' = 20 keygen and signing vectors (minutes).
 
 ## Open items
@@ -193,7 +228,9 @@ gigabytes. Keygen and open take seconds on 16 cores.
 - **h' = 20 chain cache.** A sliding window of upcoming bottom leaves, recomputed in the
   background at ~2× the maintenance cost.
 - **Secret hygiene.** Seeds, midstates, chain-cache entries and hash scratch are wiped on drop.
-  Stack and register residue in the SIMD kernels is best effort. `mlock` / `MADV_DONTDUMP` for the
-  chain cache is not done yet.
+  Scratch buffers that hold secret chain values are sized before use, so growing them never frees
+  an unwiped buffer. The entries of signed leaves are wiped by maintenance; at most 32 wait for
+  it, and past that `sign` wipes inline (~2 µs). Stack and register residue in the SIMD kernels
+  is best effort. `mlock` / `MADV_DONTDUMP` for the chain cache is not done yet.
 - **Concurrency.** Index allocation and cache pickup share one short critical section. That is
   fine at consensus rates, but not lock-free.

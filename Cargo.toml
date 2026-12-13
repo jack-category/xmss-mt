@@ -10,6 +10,8 @@ path = "src/lib.rs"
 
 [dependencies]
 getrandom = "0.3"
+# pthread_atfork, so a forked child's copy of a signer refuses to sign.
+libc = "0.2"
 # Thread pool for large batches (dispatch ~3-5 us vs ~11 us per spawned
 # std thread; nests without oversubscription). Optional: without it, large
 # batches fall back to std::thread::scope.

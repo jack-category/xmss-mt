@@ -277,6 +277,10 @@ impl HashCtx {
     ) {
         let n = values.len();
         debug_assert!(adrs.len() == n && start.len() == n && steps.len() == n);
+        // `b2` and `out` hold secret chain values: size them before use so
+        // that growing them never frees an unwiped buffer.
+        reserve_wiped(&mut s.b2, n);
+        reserve_wiped(&mut s.out, n);
         let max = steps.iter().copied().max().unwrap_or(0);
         let mut act: Vec<u32> = Vec::with_capacity(n);
         for t in 0..max {
@@ -416,6 +420,15 @@ pub fn wots_digits(m: &Node) -> [u8; WOTS_LEN] {
 /// Chains processed together per step (bounded so the step's block
 /// buffers stay in L2).
 const CHAIN_GROUP: usize = 512;
+
+/// Ensures `v` can hold `n` elements without reallocating, wiping (not
+/// just freeing) the old buffer if it has to grow.
+fn reserve_wiped<T: Zeroize>(v: &mut Vec<T>, n: usize) {
+    if v.capacity() < n {
+        v.zeroize();
+        *v = Vec::with_capacity(n);
+    }
+}
 
 /// Reusable buffers for the batch hash calls.
 #[derive(Default)]
