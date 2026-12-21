@@ -212,6 +212,46 @@ fn unknown_key_state_and_double_create() {
     assert!(Signer::create(&sk, log.clone(), SignerConfig::default()).is_err());
 }
 
+/// A damaged SK_SEED keeps the key id (it is derived from the public key),
+/// so the log alone cannot catch it: the signer must check the rebuilt top
+/// root before it writes the log or signs.
+#[test]
+fn damaged_secret_seed_is_refused_before_the_log_moves() {
+    let p = Params::custom(6, 2).unwrap();
+    let sk = key(p, 9);
+    let id = sk.public_key().key_id();
+    let mut bytes = sk.to_bytes();
+    bytes[17] ^= 1; // first byte of SK_SEED
+    let bad = SecretKey::from_bytes(&bytes).unwrap();
+    assert_eq!(bad.public_key().key_id(), id);
+
+    let log = Arc::new(MemoryIndexLog::new());
+    log.advance(&id, None, 3).unwrap();
+    assert!(matches!(
+        Signer::open(&bad, log.clone(), SignerConfig::default()),
+        Err(Error::KeyMismatch)
+    ));
+    assert!(matches!(
+        Signer::open_with_floor(&bad, log.clone(), SignerConfig::default(), 10),
+        Err(Error::KeyMismatch)
+    ));
+    assert_eq!(log.load(&id).unwrap(), Some(3));
+    assert_eq!(log.advances(), 1);
+
+    let fresh = Arc::new(MemoryIndexLog::new());
+    assert!(matches!(
+        Signer::create(&bad, fresh.clone(), SignerConfig::default()),
+        Err(Error::KeyMismatch)
+    ));
+    assert_eq!(fresh.load(&id).unwrap(), None);
+
+    // The intact key still opens at the unchanged mark.
+    let s = Signer::open(&sk, log, SignerConfig::default()).unwrap();
+    assert_eq!(s.next_index(), 3);
+    let sig = s.sign(b"m").unwrap();
+    verify(&sk.public_key(), b"m", &sig).unwrap();
+}
+
 #[test]
 fn startup_failures_preserve_the_last_committed_mark() {
     let p = Params::custom(10, 2).unwrap();
@@ -897,4 +937,57 @@ fn batch_verify_matches_single() {
         assert_eq!(got, want, "round {round}");
     }
     assert!(verify_batch(&[]).is_empty());
+}
+
+/// Signatures of one bottom subtree share their upper layers; the batch
+/// verifies each distinct (key, subtree, bottom root, upper bytes) group
+/// once. Groups span Verifiers of the same key, and damage to either layer
+/// must still be caught per item.
+#[test]
+fn batch_verify_shares_upper_layers_within_a_subtree() {
+    use xmss_mt::{Verifier, verify_batch};
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 40);
+    let pk = sk.public_key();
+    let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
+    let upper = p.index_bytes() + 32 + p.layer_bytes();
+    let items: Vec<(Vec<u8>, Vec<u8>)> = (0..24u64)
+        .map(|i| {
+            let m = msg(i);
+            let mut sig = s.sign(&m).unwrap();
+            match i % 4 {
+                1 => sig[upper + 5] ^= 1,                     // the same upper damage
+                2 if i < 12 => sig[upper + 7] ^= 2,           // other upper damage
+                3 if i < 8 => sig[p.index_bytes() + 40] ^= 1, // bottom layer
+                _ => {}
+            }
+            (m, sig)
+        })
+        .collect();
+    assert!(
+        items
+            .iter()
+            .all(|(_, s)| p.tree_index(signature_index(&p, s).unwrap(), 0) == 0)
+    );
+    let want: Vec<bool> = items
+        .iter()
+        .map(|(m, s)| verify(&pk, m, s).is_ok())
+        .collect();
+    assert_eq!(want.iter().filter(|&&b| b).count(), 13);
+    let vs = [Verifier::new(pk.clone()), Verifier::new(pk.clone())];
+    for round in 0..2 {
+        // Round 1 runs with warm caches.
+        let batch: Vec<(&Verifier, &[u8], &[u8])> = items
+            .iter()
+            .enumerate()
+            .map(|(n, (m, s))| (&vs[n % 2], &m[..], &s[..]))
+            .collect();
+        let got: Vec<bool> = verify_batch(&batch).iter().map(Result::is_ok).collect();
+        assert_eq!(got, want, "round {round}");
+    }
+    for v in &vs {
+        for ((m, s), w) in items.iter().zip(&want) {
+            assert_eq!(v.verify(m, s).is_ok(), *w);
+        }
+    }
 }

@@ -632,6 +632,17 @@ pub struct Signer {
     inner: Arc<Inner>,
 }
 
+/// The log write [`Signer::new`] makes once the key has been checked.
+#[derive(Clone, Copy)]
+enum Initial {
+    /// A fresh key: create the record (one reservation chunk).
+    Create,
+    /// Resume at the record's high-water mark.
+    Resume,
+    /// Disaster recovery: move the record (`None`: missing) up to the floor.
+    Raise(Option<u64>),
+}
+
 /// Pieces picked up under the lock for one signature.
 struct Parts {
     idx: u64,
@@ -652,7 +663,7 @@ impl Signer {
     ) -> Result<Self, Error> {
         let key_id = sk.public_key().key_id();
         let start = log.load(&key_id)?.ok_or(Error::UnknownKeyState)?;
-        Self::new(sk, Box::new(log), cfg, start, false)
+        Self::new(sk, Box::new(log), cfg, start, Initial::Resume)
     }
 
     /// Disaster recovery: opens a signer at `max(log record, floor)`,
@@ -671,18 +682,11 @@ impl Signer {
             return Err(Error::Exhausted);
         }
         let key_id = sk.public_key().key_id();
-        let start = match log.load(&key_id)? {
-            Some(h) if h >= floor => h,
-            Some(h) => {
-                log.advance(&key_id, Some(h), floor)?;
-                floor
-            }
-            None => {
-                log.advance(&key_id, None, floor)?;
-                floor
-            }
+        let (start, initial) = match log.load(&key_id)? {
+            Some(h) if h >= floor => (h, Initial::Resume),
+            prev => (floor, Initial::Raise(prev)),
         };
-        Self::new(sk, Box::new(log), cfg, start, false)
+        Self::new(sk, Box::new(log), cfg, start, initial)
     }
 
     /// Creates the index log record for a fresh key (fails if one exists)
@@ -698,15 +702,17 @@ impl Signer {
                 current: Some(current),
             }));
         }
-        Self::new(sk, Box::new(log), cfg, 0, true)
+        Self::new(sk, Box::new(log), cfg, 0, Initial::Create)
     }
 
+    /// Rebuilds the caches for `start`, checks the secret key against its
+    /// public key, and only then writes the log (`initial`).
     fn new(
         sk: &SecretKey,
         log: Box<dyn IndexLog>,
         mut cfg: SignerConfig,
         start: u64,
-        create: bool,
+        initial: Initial,
     ) -> Result<Self, Error> {
         let params = sk.params;
         let fork_gen = fork_guard::register();
@@ -739,11 +745,23 @@ impl Signer {
             chunk,
         };
         let state = build_state(&k, start);
-        let limit = if create {
-            log.advance(&k.key_id, None, cfg.reserve_chunk)?;
-            cfg.reserve_chunk
-        } else {
-            start
+        // The key id comes from the public half, so a damaged SK_SEED still
+        // finds the key's log record. Its top tree (already built above)
+        // would not match the root: refuse before reserving or signing
+        // anything, or every index it used would be burnt.
+        if *state.layers[params.d as usize - 1].cur.root() != k.pk.root {
+            return Err(Error::KeyMismatch);
+        }
+        let limit = match initial {
+            Initial::Create => {
+                log.advance(&k.key_id, None, cfg.reserve_chunk)?;
+                cfg.reserve_chunk
+            }
+            Initial::Raise(prev) => {
+                log.advance(&k.key_id, prev, start)?;
+                start
+            }
+            Initial::Resume => start,
         };
         let inner = Arc::new(Inner {
             k,
@@ -764,7 +782,7 @@ impl Signer {
             fork_gen,
         });
         let signer = Signer { inner };
-        if !create {
+        if !matches!(initial, Initial::Create) {
             // Reserve up front so the first signature does not wait on the log.
             signer.inner.extend(true)?;
         }

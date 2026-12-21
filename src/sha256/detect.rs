@@ -36,12 +36,15 @@ fn detect() -> CpuFeatures {
         && std::is_x86_feature_detected!("ssse3");
     let avx512f = std::is_x86_feature_detected!("avx512f");
     let avx512vl = std::is_x86_feature_detected!("avx512vl");
-    // CPUID leaves 0 and 1 exist on every x86-64 CPU.
-    let leaf0 = __cpuid(0);
+    // `__cpuid` is unsafe on older compilers (including 1.91) and safe on
+    // newer ones; the block keeps the declared MSRV (1.89) building.
+    // SAFETY: CPUID leaves 0 and 1 exist on every x86-64 CPU.
+    #[allow(unused_unsafe)]
+    let (leaf0, leaf1) = unsafe { (__cpuid(0), __cpuid(1)) };
     let amd = leaf0.ebx == u32::from_le_bytes(*b"Auth")
         && leaf0.edx == u32::from_le_bytes(*b"enti")
         && leaf0.ecx == u32::from_le_bytes(*b"cAMD");
-    let eax = __cpuid(1).eax;
+    let eax = leaf1.eax;
     let base_family = (eax >> 8) & 0xf;
     let family = if base_family == 0xf {
         base_family + ((eax >> 20) & 0xff)

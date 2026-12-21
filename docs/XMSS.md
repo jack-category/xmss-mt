@@ -107,12 +107,30 @@ pub trait IndexLog: Send + Sync {
 - **Unknown keys.** `Signer::open` fails with `UnknownKeyState` if the log has no record, so a
   restored or copied key cannot silently restart at index 0. `Signer::open_with_floor` is the
   explicit disaster-recovery override.
+- **Damaged keys.** The key id comes from the public half, so a damaged `SK_SEED` still finds the
+  key's log record. Every `Signer` constructor checks that the rebuilt top tree has the stored
+  root before it writes the log, and otherwise fails with `KeyMismatch`, so a bad key cannot burn
+  indices on invalid signatures. The check is free: the rebuild computes that tree anyway.
+  `SecretKey::from_bytes` does not check (it would cost a full top-tree build).
 - **Implementations:**
   - `FileIndexLog` is durable: one file per key with two checksummed 64-byte slots, at offsets 0
     and 4096 so that they never share a sector or page. Each write goes to the slot *not* holding
     the newest valid record, with `pwrite` and `fdatasync`. The file and its directory are fsynced
     on creation, and `flock` is held for the handle's lifetime. A torn write can only damage the
     slot being written, and a failed write is retried into the same slot.
+  - `FileIndexLog::open` fsyncs the file and its directory before reading. A writer that died
+    between `pwrite` and `fdatasync` leaves a newer record in the page cache that is not on disk.
+    Without the sync, the next writer would resume from it and overwrite the other slot, which
+    holds the only durable record. A power loss during that write would then recover an older
+    mark than indices already used.
+  - Storage assumptions: `fdatasync` returning `Ok` means the written slot survives power loss; a
+    write interrupted by power loss can damage only the 4 KiB page being written (the checksum
+    rejects it); and a failed writeback is either reported by a later fsync or leaves the pages
+    dirty. Linux has not always met the last assumption: after an `EIO` it can mark pages clean
+    and report the error only once, to the fd that saw it. A process that died after such an
+    error leaves a record that `open` cannot tell from a durable one. Keep the log on storage
+    that reports errors reliably (no thin provisioning that can run out of space; no NFS
+    without hard mounts), and do not restart a signer on a disk that has logged I/O errors.
   - `flock` locks the inode, not the path. So before every write `FileIndexLog` checks that the
     path still names its inode (else `Replaced`), and that the file still holds the record it
     last wrote (else `Conflict`). This catches a log replaced by rename, unlinked, or overwritten in
@@ -224,9 +242,13 @@ writer's update.
 - **Rollover spike.** The ~10 µs once per 1024 signatures could move to maintenance by
   precomputing the next upper-layer bytes.
 - **Batch verification** (`verify_batch`, multi-key) is implemented and tested equivalent to
-  `Verifier::verify`, but it is neutral on Zen4: 254 µs per signature cold and 45 µs warm,
-  against 241 µs and 41 µs single. SHA-NI saturates at 3–4 streams, and one signature's 67 chains
-  already give that. It should pay off on Zen5 if the 16/32-lane AVX-512 kernels win there; check
+  `Verifier::verify`. Items with the same key, bottom subtree, bottom root and upper-layer bytes
+  (every valid signature of one subtree) share one upper-layer computation, as a `Verifier` loop
+  shares it through its cache. 32 signatures of one 60/6 subtree with a cold cache take 1.8 ms,
+  the same as a loop; they took 9.4 ms before grouping. In the bench (64 signatures, 8 keys,
+  8 per subtree) a cold batch costs 82 µs per signature, down from 254. Beyond that, batching
+  is neutral on Zen4: 45 µs per signature warm, against 41 µs single. SHA-NI saturates at
+  3–4 streams, and one signature's 67 chains already give that. It should pay off on Zen5 if the 16/32-lane AVX-512 kernels win there; check
   after calibration.
 - **Where verify and maintenance time goes.** About 81% of leaf computation is the SHA-NI
   kernels and about 16% is block construction and gather/scatter in the chain loop. A fused

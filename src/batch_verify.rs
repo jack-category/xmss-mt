@@ -7,6 +7,8 @@
 //! inputs. Results are identical to verifying each item on its own with
 //! [`Verifier::verify`], including the Verifier's upper-layer cache.
 
+use std::collections::HashMap;
+
 use crate::Error;
 use crate::hash::{
     Adrs, Node, Scratch, adrs_hashtree, adrs_ltree, adrs_ots, hash_message, multi, node_from_bytes,
@@ -161,19 +163,41 @@ pub fn verify_batch(items: &[(&Verifier, &[u8], &[u8])]) -> Vec<Result<(), Error
 
     // Bottom layer for everyone, then the cache decides who needs layers 1..d.
     let roots0 = layer_roots(&mids, &pad, &jobs, &mut s);
+    let upper_of = |i: usize| {
+        let (v, _, sig) = items[i];
+        let p = &v.public_key().params;
+        &sig[p.index_bytes() + N + p.layer_bytes()..]
+    };
     let mut pending: Vec<(usize, Node, Node)> = Vec::new(); // (item, root0, current node)
+    // Items whose upper layers would repeat a pending item's computation
+    // exactly (same key, bottom subtree, bottom root and upper bytes, as
+    // for all signatures of one subtree): (item, pending index). They take
+    // that item's result, as a Verifier loop would after caching it.
+    let mut same_as: Vec<(usize, usize)> = Vec::new();
+    let mut groups: HashMap<(u64, Node), Vec<usize>> = HashMap::new();
     for (j, root0) in jobs.iter().zip(roots0) {
         let i = j.key as usize;
-        let (v, _, sig) = items[i];
+        let v = items[i].0;
         let pk = v.public_key();
         let p = &pk.params;
-        let upper = &sig[p.index_bytes() + N + p.layer_bytes()..];
+        let upper = upper_of(i);
         if p.d == 1 {
             if root0 != pk.root {
                 res[i] = Err(Error::InvalidSignature);
             }
         } else if !v.is_cached(j.tree, &root0, upper) {
-            pending.push((i, root0, root0));
+            let reps = groups.entry((j.tree, root0)).or_default();
+            let found = reps.iter().copied().find(|&pn| {
+                let r = pending[pn].0;
+                items[r].0.public_key() == pk && upper_of(r) == upper
+            });
+            match found {
+                Some(pn) => same_as.push((i, pn)),
+                None => {
+                    reps.push(pending.len());
+                    pending.push((i, root0, root0));
+                }
+            }
         }
     }
     let max_d = pending
@@ -206,16 +230,24 @@ pub fn verify_batch(items: &[(&Verifier, &[u8], &[u8])]) -> Vec<Result<(), Error
             pending[pn].2 = root;
         }
     }
-    for (i, root0, top) in pending {
-        let (v, _, sig) = items[i];
-        let pk = v.public_key();
-        let p = &pk.params;
-        if top == pk.root {
-            v.remember(
-                p.tree_index(idxs[i], 0),
-                root0,
-                &sig[p.index_bytes() + N + p.layer_bytes()..],
-            );
+    let remember = |i: usize, root0: Node| {
+        let v = items[i].0;
+        let tree0 = v.public_key().params.tree_index(idxs[i], 0);
+        if !v.is_cached(tree0, &root0, upper_of(i)) {
+            v.remember(tree0, root0, upper_of(i));
+        }
+    };
+    for &(i, root0, top) in &pending {
+        if top == items[i].0.public_key().root {
+            remember(i, root0);
+        } else {
+            res[i] = Err(Error::InvalidSignature);
+        }
+    }
+    for (i, pn) in same_as {
+        let (r, root0, _) = pending[pn];
+        if res[r].is_ok() {
+            remember(i, root0);
         } else {
             res[i] = Err(Error::InvalidSignature);
         }

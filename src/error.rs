@@ -24,6 +24,9 @@ pub enum Error {
     Poisoned,
     /// The index log has no record for an existing key.
     UnknownKeyState,
+    /// The secret key's seeds do not generate its stored root (a damaged or
+    /// mismatched SK_SEED): it would only produce invalid signatures.
+    KeyMismatch,
     /// An error from the index log.
     Log(LogError),
 }
@@ -40,6 +43,7 @@ impl std::fmt::Display for Error {
             Error::ReservationUnavailable => f.write_str("no durably reserved index available"),
             Error::Poisoned => f.write_str("signer poisoned by an index log failure"),
             Error::UnknownKeyState => f.write_str("index log has no record for this key"),
+            Error::KeyMismatch => f.write_str("secret key does not match its public key"),
             Error::Log(e) => write!(f, "index log: {e}"),
         }
     }

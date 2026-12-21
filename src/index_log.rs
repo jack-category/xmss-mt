@@ -242,6 +242,16 @@ fn newest(slots: [Option<Record>; 2], empty: bool) -> Result<Option<(Record, usi
     }
 }
 
+/// Fsyncs the directory holding `path`, making its entry durable.
+fn sync_dir(path: &Path) -> Result<(), LogError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 fn lock_file(file: &File) -> Result<(), LogError> {
     file.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => LogError::Locked,
@@ -259,7 +269,7 @@ impl FileIndexLog {
             .write(true)
             .create_new(true)
             .open(path.as_ref())?;
-        Self::from_file(path.as_ref(), file)
+        Self::from_file(path.as_ref(), file, false)
     }
 
     /// Opens and locks an existing log file. A missing file is an error
@@ -267,17 +277,33 @@ impl FileIndexLog {
     /// pass for a fresh log. An empty file (a crash between [`create`] and
     /// the first record) has no record.
     ///
+    /// Before reading, the file and its directory are fsynced, so the record
+    /// it resumes from is durable (see `from_file`).
+    ///
     /// [`create`]: FileIndexLog::create
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path.as_ref())?;
-        Self::from_file(path.as_ref(), file)
+        Self::from_file(path.as_ref(), file, true)
     }
 
-    fn from_file(path: &Path, mut file: File) -> Result<Self, LogError> {
+    fn from_file(path: &Path, mut file: File, existing: bool) -> Result<Self, LogError> {
         lock_file(&file)?;
+        if existing {
+            // A writer that died between `pwrite` and `fdatasync` leaves its
+            // record in the page cache, readable but not durable. Resuming
+            // from it, the next advance would overwrite the other slot, the
+            // only durable record, and a power loss during that write would
+            // recover an older mark than indices already used. So make what
+            // we are about to read durable first (and the directory entry,
+            // in case the writer died before syncing it after `create`).
+            // This assumes a failed writeback is reported by this fsync or
+            // left the pages dirty; see docs/XMSS.md.
+            file.sync_all()?;
+            sync_dir(path)?;
+        }
         let m = file.metadata()?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
@@ -405,12 +431,7 @@ impl IndexLog for FileIndexLog {
                 g.file.write_all_at(&encode_slot(&rec), 0)?;
                 g.file.write_all_at(&encode_slot(&rec), SLOT1)?;
                 g.file.sync_all()?;
-                let dir = self
-                    .path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                File::open(dir)?.sync_all()?;
+                sync_dir(&self.path)?;
                 g.failed = None;
                 g.cur = Some((rec, 0));
             }
