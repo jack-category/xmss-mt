@@ -423,3 +423,81 @@ impl IndexLog for FileIndexLog {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_refuses_invalid_or_inconsistent_slots() {
+        let a = Record {
+            key: KeyId([1; 32]),
+            seq: 1,
+            high: 10,
+        };
+        let wrong_key = Record {
+            key: KeyId([2; 32]),
+            seq: 2,
+            high: 20,
+        };
+        let backwards = Record {
+            seq: 2,
+            high: 9,
+            ..a
+        };
+        let mut damaged = encode_slot(&a);
+        damaged[56] ^= 1;
+        let invalid = [decode_slot(&damaged), decode_slot(&damaged[..SLOT - 1])];
+        assert!(matches!(newest(invalid, false), Err(LogError::Corrupt(_))));
+        for b in [wrong_key, backwards] {
+            for slots in [[Some(a), Some(b)], [Some(b), Some(a)]] {
+                assert!(matches!(newest(slots, false), Err(LogError::Corrupt(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_file_update_can_retry_its_own_visible_record() {
+        let path = std::env::temp_dir().join(format!("xmss-mt-retry-{}.log", std::process::id()));
+        let mut log = FileIndexLog::create(&path).unwrap();
+        let key = KeyId([3; 32]);
+        for (prev, high, seq, offset) in [(None, 4, 0, 0), (Some(4), 8, 1, SLOT1)] {
+            // Force a real write error while keeping the original lock alive.
+            let reader = File::open(&path).unwrap();
+            let locked = std::mem::replace(&mut log.inner.get_mut().unwrap().file, reader);
+            assert!(matches!(
+                log.advance(&key, prev, high),
+                Err(LogError::Io(_))
+            ));
+            assert_eq!(log.load(&key).unwrap(), prev);
+
+            // Model the ambiguous case where the entire slot is visible
+            // despite the I/O error. Only our exact pending record is safe.
+            let rec = Record { key, seq, high };
+            locked.write_all_at(&encode_slot(&rec), offset).unwrap();
+            log.inner.get_mut().unwrap().file = locked;
+            log.advance(&key, prev, high).unwrap();
+            assert_eq!(log.load(&key).unwrap(), Some(high));
+        }
+        // The next record matches what we want to write, but this handle
+        // has no failed attempt pending. It must belong to another writer.
+        let other = Record {
+            key,
+            seq: 2,
+            high: 12,
+        };
+        let file = &log.inner.get_mut().unwrap().file;
+        file.write_all_at(&encode_slot(&other), 0).unwrap();
+        assert!(matches!(
+            log.advance(&key, Some(8), 12),
+            Err(LogError::Conflict { current: Some(12) })
+        ));
+        assert_eq!(log.load(&key).unwrap(), Some(8));
+        drop(log);
+        assert_eq!(
+            FileIndexLog::open(&path).unwrap().load(&key).unwrap(),
+            Some(12)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

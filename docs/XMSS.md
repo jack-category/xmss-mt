@@ -93,7 +93,9 @@ pub trait IndexLog: Send + Sync {
   extends the reservation when fewer than `reserve_low_water` (default 2048) remain, so the
   signing thread normally never waits for fsync. When the reservation is used up, `sign` either
   blocks on the log (`block_on_reservation = true`, the default) or returns
-  `ReservationUnavailable`. A crash loses at most `reserve_chunk + reserve_low_water` indices.
+  `ReservationUnavailable`. With `reserve_low_water = 0`, maintenance skips early reservations
+  but still refills an empty reservation in nonblocking mode.
+  A crash loses at most `reserve_chunk + reserve_low_water` indices.
   `reserve_chunk` is clamped to 2^h / 256 (at least 1) and `reserve_low_water` to `reserve_chunk`,
   so a small key survives at least 128 restarts. The 60-height sets are not affected.
 - **Log failures.** A failed background extension is retried with exponential backoff (10 ms
@@ -203,6 +205,11 @@ gigabytes. Keygen and open take seconds on 16 cores.
   - log-failure backoff (no hang, no spin, recovery), a forked child refusing to sign, and
     `open_with_floor` refusing a floor past the end of the key.
 - `cargo test --release -- --ignored` adds the h' = 20 keygen and signing vectors (minutes).
+
+The storage tests also simulate stalled writes, lost acknowledgements, fatal background errors,
+and failure between committing a recovery floor and reserving the first chunk. They exercise
+both file slots and check that a retry can distinguish its own failed write from another
+writer's update.
 
 ## Open items
 

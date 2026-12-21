@@ -63,7 +63,8 @@ pub struct SignerConfig {
     pub reserve_chunk: u64,
     /// Background maintenance extends the reservation when fewer than this
     /// many reserved indices remain. Clamped to the effective
-    /// `reserve_chunk`.
+    /// `reserve_chunk`. Zero disables prefetching. In nonblocking mode,
+    /// maintenance still refills an empty reservation.
     pub reserve_low_water: u64,
     /// When the reservation is used up: block on the log (`true`) or fail
     /// with [`Error::ReservationUnavailable`] (`false`).
@@ -713,6 +714,10 @@ impl Signer {
             .reserve_chunk
             .clamp(1, (params.max_signatures() >> 8).max(1));
         cfg.reserve_low_water = cfg.reserve_low_water.min(cfg.reserve_chunk);
+        if !cfg.block_on_reservation {
+            // Only maintenance can refill an empty reservation in this mode.
+            cfg.reserve_low_water = cfg.reserve_low_water.max(1);
+        }
         if start >= params.max_signatures() {
             return Err(Error::Exhausted);
         }

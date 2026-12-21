@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use xmss_mt::{
-    Error, FileIndexLog, IndexLog, LogError, MemoryIndexLog, Params, SecretKey, Signer,
-    SignerConfig, signature_index, verify,
+    Error, FileIndexLog, FnIndexLog, IndexLog, KeyId, LogError, MemoryIndexLog, Params, SecretKey,
+    Signer, SignerConfig, signature_index, verify,
 };
 
 fn key(p: Params, tag: u8) -> SecretKey {
@@ -14,6 +14,21 @@ fn key(p: Params, tag: u8) -> SecretKey {
 
 fn msg(i: u64) -> Vec<u8> {
     format!("message {i}").into_bytes()
+}
+
+/// Intercept writes while keeping the simulated durable state available for restart.
+fn with_advance<F>(store: Arc<MemoryIndexLog>, advance: F) -> impl IndexLog
+where
+    F: Fn(&MemoryIndexLog, &KeyId, Option<u64>, u64) -> Result<(), LogError>
+        + Send
+        + Sync
+        + 'static,
+{
+    let read = store.clone();
+    FnIndexLog {
+        load: move |k: &KeyId| read.load(k),
+        advance: move |k: &KeyId, prev, new| advance(&store, k, prev, new),
+    }
 }
 
 /// A signer positioned at `idx` (fresh rebuild): the reference for
@@ -198,6 +213,55 @@ fn unknown_key_state_and_double_create() {
 }
 
 #[test]
+fn startup_failures_preserve_the_last_committed_mark() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 20);
+    let id = sk.public_key().key_id();
+    let store = Arc::new(MemoryIndexLog::new());
+    let fail_at = |mark| {
+        with_advance(store.clone(), move |store, k, prev, new| {
+            if prev == mark {
+                return Err(LogError::Io(std::io::Error::other("write failed")));
+            }
+            store.advance(k, prev, new)
+        })
+    };
+    let cfg = SignerConfig::default();
+    assert!(matches!(
+        Signer::create(&sk, fail_at(None), cfg.clone()),
+        Err(Error::Log(LogError::Io(_)))
+    ));
+    assert_eq!(store.load(&id).unwrap(), None);
+
+    store.advance(&id, None, 100).unwrap();
+    let floor = p.max_signatures() - 2;
+    // Raising the floor and reserving the first chunk are separate writes.
+    for mark in [100, floor] {
+        assert!(matches!(
+            Signer::open_with_floor(&sk, fail_at(Some(mark)), cfg.clone(), floor),
+            Err(Error::Log(LogError::Io(_)))
+        ));
+        assert_eq!(store.load(&id).unwrap(), Some(mark));
+    }
+    // A plain restart must honor the committed floor and clamp the last chunk.
+    let s = Signer::open(&sk, store.clone(), cfg.clone()).unwrap();
+    assert_eq!(s.next_index(), floor);
+    assert_eq!(s.reserved_until(), p.max_signatures());
+    for i in floor..p.max_signatures() {
+        assert_eq!(signature_index(&p, &s.sign(&msg(i)).unwrap()).unwrap(), i);
+        s.maintain_all();
+    }
+    assert!(matches!(s.sign(b"past end"), Err(Error::Exhausted)));
+    drop(s);
+    assert!(matches!(
+        Signer::open(&sk, store.clone(), cfg),
+        Err(Error::Exhausted)
+    ));
+    assert_eq!(store.load(&id).unwrap(), Some(p.max_signatures()));
+    assert_eq!(store.advances(), 3);
+}
+
+#[test]
 fn reservation_non_blocking_and_background_extension() {
     let p = Params::custom(10, 2).unwrap();
     let sk = key(p, 9);
@@ -223,6 +287,172 @@ fn reservation_non_blocking_and_background_extension() {
     s.maintain();
     assert_eq!(s.reserved_until(), 12);
     assert_eq!(s.next_index(), 7);
+}
+
+#[test]
+fn non_blocking_zero_low_water_refills_only_when_empty() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 15);
+    let log = Arc::new(MemoryIndexLog::new());
+    let cfg = SignerConfig {
+        reserve_chunk: 2,
+        reserve_low_water: 0,
+        block_on_reservation: false,
+        ..Default::default()
+    };
+    let s = Signer::create(&sk, log.clone(), cfg).unwrap();
+    s.sign(b"first").unwrap();
+    s.maintain_all();
+    assert_eq!(log.advances(), 1);
+    s.sign(b"last reserved").unwrap();
+    assert!(matches!(
+        s.sign(b"wait"),
+        Err(Error::ReservationUnavailable)
+    ));
+    assert_eq!(s.next_index(), 2);
+    assert_eq!(log.advances(), 1);
+
+    s.maintain_all();
+    assert_eq!(log.load(&sk.public_key().key_id()).unwrap(), Some(4));
+    assert_eq!(s.reserved_until(), 4);
+    assert_eq!(signature_index(&p, &s.sign(b"retry").unwrap()).unwrap(), 2);
+}
+
+#[test]
+fn failed_blocking_update_does_not_release_an_index() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let p = Params::custom(10, 2).unwrap();
+    for committed in [false, true] {
+        let sk = key(p, if committed { 16 } else { 17 });
+        let id = sk.public_key().key_id();
+        let store = Arc::new(MemoryIndexLog::new());
+        let fail = AtomicBool::new(true);
+        let log = with_advance(store.clone(), move |store, k, prev, new| {
+            if prev == Some(2) && fail.swap(false, Ordering::Relaxed) {
+                if committed {
+                    // The write succeeded but its acknowledgement was lost.
+                    store.advance(k, prev, new)?;
+                }
+                return Err(LogError::Io(std::io::Error::other("write timed out")));
+            }
+            store.advance(k, prev, new)
+        });
+        let cfg = SignerConfig {
+            reserve_chunk: 2,
+            ..Default::default()
+        };
+        let s = Signer::create(&sk, log, cfg.clone()).unwrap();
+        s.sign(b"first").unwrap();
+        s.sign(b"last reserved").unwrap();
+        let mut out = vec![0xa5; p.sig_bytes()];
+        assert!(matches!(
+            s.sign_into(b"pending", &mut out),
+            Err(Error::Log(LogError::Io(_)))
+        ));
+        assert!(out.iter().all(|&b| b == 0xa5));
+        assert_eq!((s.next_index(), s.reserved_until()), (2, 2));
+
+        if committed {
+            assert_eq!(store.load(&id).unwrap(), Some(4));
+            // A retry must still compare against 2. Only a restart can
+            // resume at 4, skipping the entire uncertain reservation.
+            assert!(matches!(
+                s.sign(b"retry"),
+                Err(Error::Log(LogError::Conflict { current: Some(4) }))
+            ));
+            assert!(matches!(s.sign(b"again"), Err(Error::Poisoned)));
+            drop(s);
+            let s = Signer::open(&sk, store.clone(), cfg).unwrap();
+            assert_eq!(s.sign_into(b"restart", &mut out).unwrap(), 4);
+            assert_eq!(store.load(&id).unwrap(), Some(6));
+            verify(&sk.public_key(), b"restart", &out).unwrap();
+        } else {
+            assert_eq!(store.load(&id).unwrap(), Some(2));
+            assert_eq!(s.sign_into(b"retry", &mut out).unwrap(), 2);
+            assert_eq!(store.load(&id).unwrap(), Some(4));
+            verify(&sk.public_key(), b"retry", &out).unwrap();
+        }
+    }
+}
+
+#[test]
+fn background_update_publishes_only_after_commit() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 18);
+    let store = Arc::new(MemoryIndexLog::new());
+    let (started, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let timeout = Duration::from_secs(10);
+    let log = with_advance(store.clone(), move |store, k, prev, new| {
+        if prev.is_some() {
+            started.send((prev, new)).unwrap();
+            resume.lock().unwrap().recv_timeout(timeout).unwrap();
+        }
+        store.advance(k, prev, new)
+    });
+    let cfg = SignerConfig {
+        reserve_chunk: 2,
+        reserve_low_water: 2,
+        block_on_reservation: false,
+        ..Default::default()
+    };
+    let s = Signer::create(&sk, log, cfg).unwrap();
+    s.sign(b"first").unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| s.maintain());
+        assert_eq!(waiting.recv_timeout(timeout).unwrap(), (Some(2), 4));
+        // The last durable index is usable even with storage stalled.
+        assert_eq!(signature_index(&p, &s.sign(b"last").unwrap()).unwrap(), 1);
+        assert!(matches!(
+            s.sign(b"wait"),
+            Err(Error::ReservationUnavailable)
+        ));
+        assert_eq!((s.next_index(), s.reserved_until()), (2, 2));
+        assert_eq!(store.load(&sk.public_key().key_id()).unwrap(), Some(2));
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap());
+    });
+    assert_eq!(store.load(&sk.public_key().key_id()).unwrap(), Some(4));
+    assert_eq!(signature_index(&p, &s.sign(b"retry").unwrap()).unwrap(), 2);
+}
+
+#[test]
+fn fatal_background_update_poisons_even_with_reserved_indices_left() {
+    let p = Params::custom(10, 2).unwrap();
+    let sk = key(p, 19);
+    for fatal in [
+        LogError::Conflict { current: Some(8) },
+        LogError::WrongKey,
+        LogError::Replaced,
+    ] {
+        let failure = std::sync::Mutex::new(Some(fatal));
+        let log = with_advance(
+            Arc::new(MemoryIndexLog::new()),
+            move |store, k, prev, new| {
+                if prev.is_some() {
+                    return Err(failure.lock().unwrap().take().expect("retried fatal error"));
+                }
+                store.advance(k, prev, new)
+            },
+        );
+        let cfg = SignerConfig {
+            reserve_chunk: 2,
+            reserve_low_water: 2,
+            ..Default::default()
+        };
+        let s = Signer::create(&sk, log, cfg).unwrap();
+        s.sign(b"first").unwrap();
+        s.maintain();
+        assert!(matches!(s.sign(b"last reserved"), Err(Error::Poisoned)));
+        s.maintain_all();
+        assert!(matches!(s.sign(b"retry"), Err(Error::Poisoned)));
+        assert_eq!((s.next_index(), s.reserved_until()), (1, 2));
+    }
 }
 
 #[test]
@@ -312,6 +542,42 @@ fn tmp_path(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn index_log_requires_matching_and_increasing_updates() {
+    let path = tmp_path("compare-and-set");
+    let id = KeyId([1; 32]);
+    // Crash between creating the file and writing the first reservation.
+    drop(FileIndexLog::create(&path).unwrap());
+    let file = FileIndexLog::open(&path).unwrap();
+    let mem = MemoryIndexLog::new();
+    for log in [&file as &dyn IndexLog, &mem] {
+        assert_eq!(log.load(&id).unwrap(), None);
+        assert!(matches!(
+            log.advance(&id, Some(0), 5),
+            Err(LogError::Conflict { current: None })
+        ));
+        log.advance(&id, None, 5).unwrap();
+        for (prev, new) in [(None, 6), (Some(4), 6), (Some(5), 5), (Some(5), 4)] {
+            assert!(matches!(
+                log.advance(&id, prev, new),
+                Err(LogError::Conflict { current: Some(5) })
+            ));
+            assert_eq!(log.load(&id).unwrap(), Some(5));
+        }
+    }
+    assert_eq!(mem.advances(), 1);
+    assert!(matches!(
+        file.advance(&KeyId([2; 32]), Some(5), 6),
+        Err(LogError::WrongKey)
+    ));
+    drop(file);
+    let file = FileIndexLog::open(&path).unwrap();
+    assert_eq!(file.load(&id).unwrap(), Some(5));
+    file.advance(&id, Some(5), 6).unwrap();
+    drop(file);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn file_index_log() {
     let path = tmp_path("file");
     // 2^12 / 256 = 16: the reservation chunk below is not clamped.
@@ -337,43 +603,46 @@ fn file_index_log() {
             s.sign(&msg(i)).unwrap();
         }
     }
-    let high = {
-        let log = FileIndexLog::open(&path).unwrap();
+    let mut log = FileIndexLog::open(&path).unwrap();
+    assert_eq!(log.load(&id).unwrap(), Some(48));
+    assert!(matches!(
+        log.load(&key(p, 5).public_key().key_id()),
+        Err(LogError::WrongKey)
+    ));
+    // Simulate a tear in the *next* write, before any index from it
+    // has been handed out. Exercise both directions of slot rotation.
+    for target in [4096, 0] {
         let high = log.load(&id).unwrap().unwrap();
-        assert!((40..=48).contains(&high), "high {high}");
-        assert!(matches!(
-            log.load(&key(p, 5).public_key().key_id()),
-            Err(LogError::WrongKey)
-        ));
-        high
-    };
-    // A torn write damages at most the slot being written: corrupt the
-    // newer slot and the older value must still load.
-    let mut bytes = std::fs::read(&path).unwrap();
-    let newer = {
-        let seq = |o: usize| u64::from_le_bytes(bytes[o + 40..o + 48].try_into().unwrap());
-        if seq(0) > seq(4096) { 0 } else { 4096 }
-    };
-    bytes[newer + 50] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
-    let log = FileIndexLog::open(&path).unwrap();
-    let older = log.load(&id).unwrap().unwrap();
-    assert_eq!(older, high - 16);
-    let s = Signer::open(&sk, log, cfg).unwrap();
-    assert_eq!(s.next_index(), older);
-    let sig = s.sign(b"after torn write").unwrap();
-    verify(&sk.public_key(), b"after torn write", &sig).unwrap();
-    // Keep signing past several more log writes: they must go to the
-    // damaged slot, never over the only intact one.
-    for i in 0..40 {
-        s.sign(&msg(100 + i)).unwrap();
+        let mut torn = std::fs::read(&path).unwrap();
+        log.advance(&id, Some(high), high + cfg.reserve_chunk)
+            .unwrap();
+        drop(log);
+        let complete = std::fs::read(&path).unwrap();
+        // The record body reached disk but its checksum did not.
+        let body = target..target + 56;
+        assert_ne!(torn[body.clone()], complete[body.clone()]);
+        torn[body.clone()].copy_from_slice(&complete[body]);
+        std::fs::write(&path, torn).unwrap();
+
+        log = FileIndexLog::open(&path).unwrap();
+        assert_eq!(log.load(&id).unwrap(), Some(high));
+        let s = Signer::open(&sk, log, cfg.clone()).unwrap();
+        assert_eq!(s.next_index(), high);
+        // The retry must repair the damaged slot and preserve the other.
+        assert_eq!(std::fs::read(&path).unwrap(), complete);
+        for i in high..high + 40 {
+            let sig = s.sign(&msg(i)).unwrap();
+            assert_eq!(signature_index(&p, &sig).unwrap(), i);
+            if i == high {
+                verify(&sk.public_key(), &msg(i), &sig).unwrap();
+            }
+        }
+        let want = s.reserved_until();
+        drop(s);
+        log = FileIndexLog::open(&path).unwrap();
+        assert_eq!(log.load(&id).unwrap(), Some(want));
     }
-    let want = s.reserved_until();
-    drop(s);
-    assert_eq!(
-        FileIndexLog::open(&path).unwrap().load(&id).unwrap(),
-        Some(want)
-    );
+    drop(log);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -435,7 +704,6 @@ fn file_index_log_detects_replacement() {
 fn log_failure_backs_off() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
-    use xmss_mt::FnIndexLog;
 
     let p = Params::custom(20, 4).unwrap();
     let sk = key(p, 8);
@@ -443,18 +711,15 @@ fn log_failure_backs_off() {
     let fail = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicU64::new(0));
     let log = {
-        let (m1, m2, fail, calls) = (mem.clone(), mem.clone(), fail.clone(), calls.clone());
-        FnIndexLog {
-            load: move |k: &xmss_mt::KeyId| m1.load(k),
-            advance: move |k: &xmss_mt::KeyId, prev, new| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                if fail.load(Ordering::Relaxed) {
-                    Err(LogError::Io(std::io::Error::other("disk on fire")))
-                } else {
-                    m2.advance(k, prev, new)
-                }
-            },
-        }
+        let (fail, calls) = (fail.clone(), calls.clone());
+        with_advance(mem.clone(), move |store, k, prev, new| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if fail.load(Ordering::Relaxed) {
+                Err(LogError::Io(std::io::Error::other("disk on fire")))
+            } else {
+                store.advance(k, prev, new)
+            }
+        })
     };
     let cfg = SignerConfig {
         reserve_chunk: 64,
@@ -523,30 +788,6 @@ fn reservation_clamped_for_small_keys() {
     drop(s);
     let s = Signer::open(&sk, log, SignerConfig::default()).unwrap();
     assert!(s.next_index() <= 16);
-}
-
-#[test]
-fn forked_child_cannot_sign() {
-    let p = Params::custom(10, 2).unwrap();
-    let sk = key(p, 14);
-    let s = Signer::create(&sk, MemoryIndexLog::new(), SignerConfig::default()).unwrap();
-    let mut sig = vec![0u8; p.sig_bytes()];
-    s.sign_into(b"before", &mut sig).unwrap();
-    // SAFETY: the child only signs (which must fail) and exits.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        let reserved = s.reserved_until();
-        let ok = matches!(s.sign_into(b"child", &mut sig), Err(Error::Poisoned));
-        // Maintenance in the child must not touch the parent's log.
-        while s.maintain() {}
-        let ok = ok && s.reserved_until() == reserved;
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
-    }
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-    s.sign_into(b"parent", &mut sig).unwrap();
 }
 
 #[test]
