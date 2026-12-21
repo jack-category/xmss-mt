@@ -403,9 +403,35 @@ impl State {
         }
     }
 
+    /// Makes the caches serve index `idx` and picks up the pieces for
+    /// signing it. Fails, before any secret is used, if a cache does not
+    /// belong to `idx`'s subtree or OTS key (a bug: the caller poisons).
+    fn pick_up(&mut self, k: &KeyCtx, idx: u64) -> Result<Parts, &'static str> {
+        let mut s = Scratch::default();
+        self.ensure_ready(k, idx, &mut s)?;
+        let tree = k.params.tree_index(idx, 0);
+        let leaf = k.params.leaf_index(idx, 0);
+        let chains = self
+            .cur_chains
+            .get_mut(leaf as usize)
+            .and_then(Option::take);
+        // The chain values of another OTS key would be released as they
+        // are wherever the digit is a multiple of the stride.
+        if chains.as_ref().is_some_and(|c| !c.is_key(0, tree, leaf)) {
+            return Err("chain cache entry belongs to another OTS key");
+        }
+        self.consumed = self.consumed.max(leaf + 1);
+        Ok(Parts {
+            idx,
+            bottom: self.layers[0].cur.clone(),
+            chains,
+            upper: self.upper.clone(),
+        })
+    }
+
     /// Makes the caches serve index `idx` (rolling trees over, finishing
     /// them synchronously if maintenance fell behind).
-    fn ensure_ready(&mut self, k: &KeyCtx, idx: u64, s: &mut Scratch) {
+    fn ensure_ready(&mut self, k: &KeyCtx, idx: u64, s: &mut Scratch) -> Result<(), &'static str> {
         let p = &k.params;
         let mut rolled = false;
         for j in 0..p.d as usize {
@@ -413,17 +439,17 @@ impl State {
             if self.layers[j].cur_tree == t {
                 continue;
             }
-            debug_assert_eq!(
-                t,
-                self.layers[j].cur_tree + 1,
-                "indices advance one at a time"
-            );
+            // Indices are handed out one at a time under the state lock, so
+            // a layer only ever moves on to the tree after its current one,
+            // which is the one being built. Anything else would sign with
+            // nodes, chain values or root signatures made for another tree.
+            if self.layers[j].cur_tree.checked_add(1) != Some(t) {
+                return Err("rollover does not move to the next subtree");
+            }
+            let Some(mut b) = self.layers[j].next.take_if(|b| b.tree == t) else {
+                return Err("next subtree does not match the index");
+            };
             rolled = true;
-            let mut b = self.layers[j]
-                .next
-                .take()
-                .expect("next tree exists while indices remain");
-            debug_assert_eq!(b.tree, t);
             if !b.complete {
                 // Maintenance fell behind: finish the tree here. Chunks in
                 // flight are recomputed; their late results are discarded.
@@ -480,6 +506,7 @@ impl State {
         if rolled {
             self.upper = Arc::new(upper_bytes(k, &self.layers, idx));
         }
+        Ok(())
     }
 }
 
@@ -837,17 +864,7 @@ impl Signer {
             // inconsistent.
             let mut st = inner.state.lock().map_err(|_| Error::Poisoned)?;
             let idx = inner.take_index()?;
-            let mut s = Scratch::default();
-            st.ensure_ready(k, idx, &mut s);
-            let leaf = k.params.leaf_index(idx, 0);
-            let chains = st.cur_chains.get_mut(leaf as usize).and_then(Option::take);
-            st.consumed = st.consumed.max(leaf + 1);
-            Parts {
-                idx,
-                bottom: st.layers[0].cur.clone(),
-                chains,
-                upper: st.upper.clone(),
-            }
+            st.pick_up(k, idx).map_err(|m| inner.fail(m))?
         };
         let idx = parts.idx;
         inner.assemble(msg, &parts, out);
@@ -923,6 +940,12 @@ impl Inner {
     #[inline]
     fn forked(&self) -> bool {
         fork_guard::generation() != self.fork_gen
+    }
+
+    /// Poisons the signer after a failed consistency check.
+    fn fail(&self, m: &'static str) -> Error {
+        lock(&self.res).poisoned = true;
+        Error::Internal(m)
     }
 
     /// Signals the maintenance thread; the futex wake only happens when it
@@ -1161,5 +1184,93 @@ impl Drop for MaintenanceHandle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryIndexLog;
+
+    /// A 16-index key with 4-leaf subtrees and a full chain cache.
+    fn signer() -> Signer {
+        let p = Params::custom(4, 2).unwrap();
+        let sk = SecretKey::from_seeds(p, &[1; N], &[2; N], &[3; N]);
+        let cfg = SignerConfig {
+            chain_stride: Some(1),
+            ..Default::default()
+        };
+        Signer::create(&sk, MemoryIndexLog::new(), cfg).unwrap()
+    }
+
+    fn corrupt(s: &Signer, f: impl FnOnce(&mut State)) {
+        f(&mut s.inner.state.lock().unwrap());
+    }
+
+    /// The next signature fails the check without writing anything, and the
+    /// signer stays poisoned.
+    fn assert_refuses(s: &Signer) {
+        let mut out = vec![0u8; s.params().sig_bytes()];
+        let r = s.sign_into(b"m", &mut out);
+        assert!(matches!(r, Err(Error::Internal(_))), "{r:?}");
+        assert!(out.iter().all(|&b| b == 0), "signature bytes were written");
+        assert!(matches!(s.sign(b"m"), Err(Error::Poisoned)));
+    }
+
+    #[test]
+    fn chain_cache_entry_of_another_key_is_refused() {
+        let s = signer();
+        corrupt(&s, |st| st.cur_chains.swap(0, 1));
+        assert_refuses(&s);
+    }
+
+    #[test]
+    fn chain_cache_entry_of_another_tree_is_refused() {
+        let s = signer();
+        s.sign(b"m").unwrap();
+        // The entry of leaf 1 of the next bottom tree, in leaf 1's place.
+        corrupt(&s, |st| {
+            let (cur, next) = (&mut st.cur_chains, &mut st.next_chains);
+            let k = &s.inner.k;
+            next[1] = tree::leaves(
+                &k.ctx,
+                &k.sctx,
+                0,
+                1,
+                1,
+                1,
+                k.capture_for(0),
+                &mut Scratch::default(),
+            )
+            .1
+            .pop()
+            .map(|(_, slot)| slot);
+            std::mem::swap(&mut cur[1], &mut next[1]);
+        });
+        assert_refuses(&s);
+    }
+
+    #[test]
+    fn next_tree_for_another_index_is_refused() {
+        let s = signer();
+        for _ in 0..4 {
+            s.sign(b"m").unwrap();
+        }
+        // Index 4 rolls the bottom layer over to tree 1.
+        corrupt(&s, |st| st.layers[0].next.as_mut().unwrap().tree = 2);
+        assert_refuses(&s);
+    }
+
+    #[test]
+    fn rollover_by_other_than_one_tree_is_refused() {
+        let s = signer();
+        // Index 0 needs bottom tree 0. The layer claims to be at tree 2, with
+        // tree 0 under construction: the next tree matches the index, only
+        // the step does not.
+        corrupt(&s, |st| {
+            st.layers[0].cur_tree = 2;
+            st.layers[0].next.as_mut().unwrap().tree = 0;
+        });
+        assert_refuses(&s);
     }
 }

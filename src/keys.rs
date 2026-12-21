@@ -257,16 +257,19 @@ fn layer_root(p: &Params, ctx: &HashCtx, idx: u64, layer: u32, msg: &Node, bytes
     root_from_auth(ctx, layer, tree, leaf, &leaf_node, auth, &mut s)
 }
 
+/// The bytes of signature layers `1..d` (`sig` has the right length): all
+/// that [`upper_root`] reads, and so the cache key of [`Verifier`].
+pub(crate) fn upper_layers<'a>(p: &Params, sig: &'a [u8]) -> &'a [u8] {
+    &sig[p.index_bytes() + N + p.layer_bytes()..]
+}
+
 /// The top root implied by layers `1..d` given the bottom root.
 fn upper_root(pk: &PublicKey, ctx: &HashCtx, idx: u64, root0: Node, sig: &[u8]) -> Node {
     let p = &pk.params;
-    let mut node = root0;
-    let mut off = p.index_bytes() + N + p.layer_bytes();
-    for layer in 1..p.d {
-        node = layer_root(p, ctx, idx, layer, &node, &sig[off..]);
-        off += p.layer_bytes();
-    }
-    node
+    let layers = upper_layers(p, sig).chunks_exact(p.layer_bytes());
+    (1..p.d).zip(layers).fold(root0, |node, (layer, bytes)| {
+        layer_root(p, ctx, idx, layer, &node, bytes)
+    })
 }
 
 /// A verifier for one public key that remembers the upper layers of
@@ -318,37 +321,14 @@ impl Verifier {
             };
         }
         let tree0 = p.tree_index(idx, 0);
-        let upper = &sig[p.index_bytes() + N + p.layer_bytes()..];
-        let hit = self
-            .cache
-            .read()
-            .unwrap()
-            .iter()
-            .flatten()
-            .any(|v| v.tree0 == tree0 && v.root0 == root0 && v.upper == upper);
-        if hit {
+        let upper = upper_layers(p, sig);
+        if self.is_cached(tree0, &root0, upper) {
             return Ok(());
         }
         if upper_root(&self.pk, &self.ctx, idx, root0, sig) != self.pk.root {
             return Err(Error::InvalidSignature);
         }
-        let v = std::sync::Arc::new(Verified {
-            tree0,
-            root0,
-            upper: upper.to_vec(),
-        });
-        let mut c = self.cache.write().unwrap();
-        // Keep the newest two subtrees.
-        let slot = match c
-            .iter()
-            .position(|e| e.as_ref().is_none_or(|e| e.tree0 == tree0))
-        {
-            Some(i) => i,
-            None => (0..2)
-                .min_by_key(|&i| c[i].as_ref().map_or(0, |e| e.tree0))
-                .unwrap(),
-        };
-        c[slot] = Some(v);
+        self.remember(tree0, root0, upper);
         Ok(())
     }
 }
@@ -359,7 +339,12 @@ impl Verifier {
     }
 
     /// Whether this exact (bottom tree, bottom root, upper bytes) triple was
-    /// fully verified before.
+    /// fully verified before. `upper` is [`upper_layers`] of the signature.
+    ///
+    /// The upper layers' result is a function of exactly these three values
+    /// (and the key): their tree and leaf indices come from the bottom tree
+    /// index, the node they sign is the bottom root, and [`upper_root`]
+    /// reads nothing but these bytes.
     pub(crate) fn is_cached(&self, tree0: u64, root0: &Node, upper: &[u8]) -> bool {
         self.cache
             .read()

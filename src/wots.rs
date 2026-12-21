@@ -114,13 +114,31 @@ pub fn pk_from_sig(
 
 /// Secret chain values of one OTS key at positions `0, stride, 2*stride, ...`
 /// (chain-major: `chain * per_chain + pos / stride`). Wiped on drop.
+///
+/// The slot records which OTS key it belongs to, so a signer can check it
+/// against the index it signs before releasing any of its values.
 pub struct ChainSlot {
+    layer: u32,
+    tree: u64,
+    leaf: u32,
     vals: Box<[Node]>,
 }
 
 impl ChainSlot {
-    pub fn new(vals: Box<[Node]>) -> Self {
-        ChainSlot { vals }
+    /// Chain values of OTS key (`layer`, `tree`, `leaf`).
+    pub fn new(layer: u32, tree: u64, leaf: u32, vals: Box<[Node]>) -> Self {
+        ChainSlot {
+            layer,
+            tree,
+            leaf,
+            vals,
+        }
+    }
+
+    /// Whether these are the chain values of OTS key (`layer`, `tree`, `leaf`).
+    #[inline]
+    pub fn is_key(&self, layer: u32, tree: u64, leaf: u32) -> bool {
+        (self.layer, self.tree, self.leaf) == (layer, tree, leaf)
     }
 
     #[inline]
@@ -145,6 +163,13 @@ impl Drop for ChainSlot {
 
 impl std::fmt::Debug for ChainSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ChainSlot({} values)", self.vals.len())
+        write!(
+            f,
+            "ChainSlot(layer {}, tree {}, leaf {}: {} values)",
+            self.layer,
+            self.tree,
+            self.leaf,
+            self.vals.len()
+        )
     }
 }

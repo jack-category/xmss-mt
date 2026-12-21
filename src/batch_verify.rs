@@ -14,7 +14,7 @@ use crate::hash::{
     Adrs, Node, Scratch, adrs_hashtree, adrs_ltree, adrs_ots, hash_message, multi, node_from_bytes,
     wots_digits,
 };
-use crate::keys::{Verifier, signature_index};
+use crate::keys::{Verifier, signature_index, upper_layers};
 use crate::params::{N, W, WOTS_LEN};
 use crate::sha256::{BlockSchedule, Cv};
 
@@ -165,8 +165,7 @@ pub fn verify_batch(items: &[(&Verifier, &[u8], &[u8])]) -> Vec<Result<(), Error
     let roots0 = layer_roots(&mids, &pad, &jobs, &mut s);
     let upper_of = |i: usize| {
         let (v, _, sig) = items[i];
-        let p = &v.public_key().params;
-        &sig[p.index_bytes() + N + p.layer_bytes()..]
+        upper_layers(&v.public_key().params, sig)
     };
     let mut pending: Vec<(usize, Node, Node)> = Vec::new(); // (item, root0, current node)
     // Items whose upper layers would repeat a pending item's computation
@@ -209,12 +208,11 @@ pub fn verify_batch(items: &[(&Verifier, &[u8], &[u8])]) -> Vec<Result<(), Error
         let mut jobs = Vec::new();
         let mut who = Vec::new();
         for (pn, &(i, _, node)) in pending.iter().enumerate() {
-            let (v, _, sig) = items[i];
-            let p = &v.public_key().params;
+            let p = &items[i].0.public_key().params;
             if layer >= p.d {
                 continue;
             }
-            let off = p.index_bytes() + N + layer as usize * p.layer_bytes();
+            let off = (layer as usize - 1) * p.layer_bytes();
             jobs.push(Job {
                 key: i as u32,
                 layer,
@@ -222,7 +220,7 @@ pub fn verify_batch(items: &[(&Verifier, &[u8], &[u8])]) -> Vec<Result<(), Error
                 leaf: p.leaf_index(idxs[i], layer),
                 height: p.tree_height(),
                 msg: node,
-                bytes: &sig[off..],
+                bytes: &upper_of(i)[off..],
             });
             who.push(pn);
         }

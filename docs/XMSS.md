@@ -104,6 +104,13 @@ pub trait IndexLog: Send + Sync {
 - **Fatal errors.** `Conflict` (another writer, or a rolled-back log), `WrongKey` and `Replaced`
   poison the signer permanently: every later `sign` returns `Poisoned`. So does use after `fork()`
   in the child, and a panic while the signer's state lock was held.
+- **Consistency checks.** Chain-cache entries record the OTS key (layer, tree, leaf) they belong
+  to. Under the lock, before any secret is used, `sign` checks that the entry it picked up
+  belongs to the index's OTS key, and that a rollover moves each layer to the next subtree
+  and to the tree that was being built for it. These hold by construction: indices are taken
+  one at a time under the state lock. A failure would mean a bug that signs with another
+  key's secrets, so the signature is not produced, `sign` returns `Internal` and the signer is
+  poisoned.
 - **Unknown keys.** `Signer::open` fails with `UnknownKeyState` if the log has no record, so a
   restored or copied key cannot silently restart at index 0. `Signer::open_with_floor` is the
   explicit disaster-recovery override.
@@ -221,8 +228,18 @@ gigabytes. Keygen and open take seconds on 16 cores.
   - the file log: torn-write recovery, writes never landing on the only intact slot, and detection
     of a log file that was renamed over, unlinked, or overwritten in place;
   - log-failure backoff (no hang, no spin, recovery), a forked child refusing to sign, and
-    `open_with_floor` refusing a floor past the end of the key.
-- `cargo test --release -- --ignored` adds the h' = 20 keygen and signing vectors (minutes).
+    `open_with_floor` refusing a floor past the end of the key;
+  - the signer's consistency checks, each triggered by corrupting the signer's state directly;
+  - verifier hardening (`tests/verify_hardening.rs`), on a signature from every parameter set.
+    Flipping any bit of the index or randomizer, the first or last byte of any node, or any bit
+    of the public key must be rejected by every verification path: `verify`, a `Verifier` with
+    a warm cache, and `verify_batch` on a warm and on a cold `Verifier`. Every slice boundary
+    of the encoding is next to one of those bytes. The same paths must also agree on 3,150
+    structured inputs: the 150 valid vectors, plus spliced, swapped and duplicated nodes and
+    layers, other indices, randomizers and messages, and wrong lengths. Each path gets its own
+    `Verifier`, so that one path's cache cannot mask a bug in another.
+- `cargo test --release -- --ignored` adds the h' = 20 keygen and signing vectors (minutes), and
+  flipping every bit of two signatures per parameter set.
 
 The storage tests also simulate stalled writes, lost acknowledgements, fatal background errors,
 and failure between committing a recovery floor and reserving the first chunk. They exercise

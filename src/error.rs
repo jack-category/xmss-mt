@@ -22,6 +22,11 @@ pub enum Error {
     /// The index log reported a conflicting writer or another fatal
     /// condition; the signer refuses to sign from now on.
     Poisoned,
+    /// An internal consistency check failed (a bug in this crate): the
+    /// caches picked up for an index did not belong to that index's subtree
+    /// or OTS key. Nothing was released for the index, and the signer
+    /// refuses to sign from now on (later calls return `Poisoned`).
+    Internal(&'static str),
     /// The index log has no record for an existing key.
     UnknownKeyState,
     /// The secret key's seeds do not generate its stored root (a damaged or
@@ -41,7 +46,8 @@ impl std::fmt::Display for Error {
             Error::Rng => f.write_str("random number generator failure"),
             Error::Exhausted => f.write_str("key exhausted"),
             Error::ReservationUnavailable => f.write_str("no durably reserved index available"),
-            Error::Poisoned => f.write_str("signer poisoned by an index log failure"),
+            Error::Poisoned => f.write_str("signer poisoned by an earlier fatal error"),
+            Error::Internal(m) => write!(f, "internal consistency check failed: {m}"),
             Error::UnknownKeyState => f.write_str("index log has no record for this key"),
             Error::KeyMismatch => f.write_str("secret key does not match its public key"),
             Error::Log(e) => write!(f, "index log: {e}"),

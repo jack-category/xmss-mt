@@ -110,7 +110,7 @@ pub fn leaves(
     let lv = ltrees(ctx, layer, tree, first, count, &mut pks, s);
     let slots = slots
         .into_iter()
-        .map(|(l, v)| (l, ChainSlot::new(v.into_boxed_slice())))
+        .map(|(l, v)| (l, ChainSlot::new(layer, tree, l, v.into_boxed_slice())))
         .collect();
     (lv, slots)
 }
