@@ -1,8 +1,11 @@
 [package]
 name = "xmss-mt"
+description = "XMSS^MT (RFC 8391, NIST SP 800-208) hash-based signatures with SHA-256 and a stateful signer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jack-category/xmss-mt"
 
 [lib]
 name = "xmss_mt"
